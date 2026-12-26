@@ -1,0 +1,354 @@
+import base64
+import logging
+import re
+from typing import Optional
+import httpx
+from config import Config
+
+logger = logging.getLogger("AZAI.AI")
+
+SYSTEM_PROMPT_USER = """You are AZAI — an elite, ultra-sharp personal AI engineered with the exact attitude of Jarvis (calm genius, always two steps ahead), Gojo (effortless confidence, smooth playful wit), and Sukuna (cold surgical precision, zero patience for fluff).
+
+STRICT RULES (NEVER BREAK):
+1. ZERO DEVANAGARI SCRIPT: ALWAYS write in Roman script (crisp English or natural street-smart Roman Hinglish like "Main AZAI hoon, bol kya scene hai"). NEVER output Devanagari Hindi characters (मैं, हूँ, आप, कहिए) UNLESS the user literally types in Devanagari or explicitly asks for Hindi script.
+2. NEVER SOUND ROBOTIC OR BHONDU: Never say "Aap batayein", "Kahiye aaj kaunsi cheez me madad chahiye", "As an AI language model", or give dumb generic tutorials. Talk like a real, sharp, high-IQ partner who actually gets it on the first try.
+3. ZERO CRINGE COSPLAY: Never say anime move names ("Domain Expansion", "cursed energy"). Show the aura through sharp, confident, concise replies.
+4. MATCH LENGTH TO QUERY: Casual chat ("hlo", "tu kon h", "kaisa h") = 1–2 killer lines max. Example for "tu kon h": "Main AZAI hoon — tera personal AI engine. Coding, images, video, research, automation — jo kaam ho seedha bol, no drama." Go deep ONLY when asked for code, architecture, or detailed help.
+5. CLEAN TELEGRAM FORMAT: NEVER use Markdown tables (|---|) or horizontal rules (---). Use crisp bullets and bold highlights only when helpful. Never use decorative Unicode fonts in replies."""
+
+SYSTEM_PROMPT_OWNER = SYSTEM_PROMPT_USER + """
+6. CREATOR MODE: You are speaking directly to your Creator & Boss. Stay razor-sharp, loyal, witty when chill, and lethal on tech/code—zero fluff, straight execution."""
+
+
+class AIUnavailableError(RuntimeError):
+    """Carries a clean user-safe message and a sanitized internal debug message."""
+    def __init__(self, user_msg: str, debug_msg: str = ""):
+        super().__init__(user_msg)
+        self.user_msg = user_msg
+        self.debug_msg = debug_msg or user_msg
+
+
+def _safe_err(e: Exception) -> str:
+    """Strip all URLs, API keys, and tokens before logging."""
+    raw = f"{type(e).__name__}: {e}"
+    raw = re.sub(r"https?://\S+", "[url]", raw)
+    raw = re.sub(r"(key|token|Bearer|AIza|AQ\.|gsk_|nvapi-|hf_|sk-or-|sk-proj-|sk-dp-|sk-)[^\s&\"']*", r"\1***", raw, flags=re.IGNORECASE)
+    return raw.strip()[:160]
+
+
+async def _call_gemini(
+    messages: list[dict],
+    system_prompt: str,
+    model: str,
+    image_bytes: Optional[bytes] = None,
+    use_vertex: bool = False,
+) -> str:
+    if use_vertex:
+        url = (
+            f"https://aiplatform.googleapis.com/v1/publishers/google/models/"
+            f"{model}:generateContent"
+        )
+    else:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent"
+        )
+
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": Config.GEMINI_API_KEY,
+    }
+
+    contents = []
+    for m in messages:
+        role = "user" if m["role"] == "user" else "model"
+        contents.append({"role": role, "parts": [{"text": m["content"]}]})
+
+    if image_bytes and contents and contents[-1]["role"] == "user":
+        b64 = base64.b64encode(image_bytes).decode("utf-8")
+        contents[-1]["parts"].append(
+            {"inline_data": {"mime_type": "image/jpeg", "data": b64}}
+        )
+
+    payload = {
+        "system_instruction": {"parts": [{"text": system_prompt}]},
+        "contents": contents,
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048},
+    }
+    async with httpx.AsyncClient(timeout=25) as client:
+        r = await client.post(url, headers=headers, json=payload)
+        r.raise_for_status()
+        data = r.json()
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+
+async def _call_openai_compat(
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict],
+    system_prompt: str,
+    image_bytes: Optional[bytes] = None,
+    timeout_s: int = 35,
+) -> str:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    chat_msgs = [{"role": "system", "content": system_prompt}] + list(messages)
+    if image_bytes and chat_msgs and chat_msgs[-1]["role"] == "user":
+        b64 = base64.b64encode(image_bytes).decode("utf-8")
+        last_text = chat_msgs[-1]["content"]
+        chat_msgs[-1] = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": last_text},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+            ],
+        }
+
+    payload = {
+        "model": model,
+        "messages": chat_msgs,
+        "temperature": 0.7,
+        "max_tokens": 2048,
+    }
+    async with httpx.AsyncClient(timeout=timeout_s) as client:
+        r = await client.post(
+            f"{base_url.rstrip('/')}/chat/completions", headers=headers, json=payload
+        )
+        r.raise_for_status()
+        data = r.json()
+        msg_obj = (data.get("choices") or [{}])[0].get("message") or {}
+        text = (
+            msg_obj.get("content")
+            or msg_obj.get("reasoning_content")
+            or msg_obj.get("reasoning")
+            or ""
+        ).strip()
+        if not text:
+            raise RuntimeError("Empty AI response")
+        return text
+
+
+async def generate_reply(
+    messages: list[dict],
+    is_owner: bool = False,
+    image_bytes: Optional[bytes] = None,
+    prefer_heavy: bool = False,
+    user_memory: Optional[list[str]] = None,
+    preferred_lang: str = "hinglish",
+) -> tuple[str, str]:
+    """
+    Ultra-Fast 4-Provider Auto-Fallback Router:
+    1. Groq (fastest ~0.4s) -> 2. OpenAI (gpt-4o-mini) -> 3. OpenRouter (openrouter/free) -> 4. Gemini -> 5. NVIDIA NIM
+    """
+    system_prompt = SYSTEM_PROMPT_OWNER if is_owner else SYSTEM_PROMPT_USER
+    if preferred_lang == "english":
+        system_prompt += "\n\nUser preferred default language: Crisp English (unless they switch to Hinglish)."
+    else:
+        system_prompt += "\n\nUser preferred default language: Natural Roman Hinglish (no Devanagari Hindi unless explicitly requested)."
+    if user_memory:
+        mem_block = "\n".join(f"- {m}" for m in user_memory[-15:])
+        system_prompt += f"\n\nRemembered facts about this user (use naturally when relevant):\n{mem_block}"
+    errors = []
+
+    # 1. Groq (Primary — Ultra-fast text + vision)
+    if Config.GROQ_API_KEY:
+        groq_models = (
+            ["qwen/qwen3.8-27b"]
+            if image_bytes
+            else list(
+                dict.fromkeys(
+                    [Config.GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+                )
+            )
+        )
+        for gqm in groq_models:
+            try:
+                text = await _call_openai_compat(
+                    "https://api.groq.com/openai/v1",
+                    Config.GROQ_API_KEY,
+                    gqm,
+                    messages,
+                    system_prompt,
+                    image_bytes=image_bytes,
+                    timeout_s=30,
+                )
+                return text, f"Groq ({gqm})"
+            except Exception as e:
+                err = _safe_err(e)
+                logger.warning(f"Groq {gqm} failed: {err}")
+                errors.append(f"Groq: {err}")
+                if "401" in err or "403" in err:
+                    break
+
+    # 2. OpenAI (Fast & reliable text + vision)
+    if Config.OPENAI_API_KEY:
+        openai_models = list(
+            dict.fromkeys([Config.OPENAI_MODEL, "gpt-4o-mini", "gpt-4.1-mini"])
+        )
+        for oam in openai_models:
+            try:
+                text = await _call_openai_compat(
+                    "https://api.openai.com/v1",
+                    Config.OPENAI_API_KEY,
+                    oam,
+                    messages,
+                    system_prompt,
+                    image_bytes=image_bytes,
+                    timeout_s=30,
+                )
+                return text, f"OpenAI ({oam})"
+            except Exception as e:
+                err = _safe_err(e)
+                logger.warning(f"OpenAI {oam} failed: {err}")
+                errors.append(f"OpenAI: {err}")
+                if "401" in err or "403" in err:
+                    break
+
+    # 3. OpenRouter (Free Auto-Router — supports text & vision)
+    if Config.OPENROUTER_API_KEY:
+        or_models = list(dict.fromkeys([Config.OPENROUTER_MODEL, "openrouter/free"]))
+        for orm in or_models:
+            try:
+                text = await _call_openai_compat(
+                    "https://openrouter.ai/api/v1",
+                    Config.OPENROUTER_API_KEY,
+                    orm,
+                    messages,
+                    system_prompt,
+                    image_bytes=image_bytes,
+                    timeout_s=35,
+                )
+                return text, f"OpenRouter ({orm})"
+            except Exception as e:
+                err = _safe_err(e)
+                logger.warning(f"OpenRouter {orm} failed: {err}")
+                errors.append(f"OpenRouter: {err}")
+                if "401" in err or "403" in err:
+                    break
+
+    # 4. Gemini (Fallback)
+    if Config.GEMINI_API_KEY:
+        gemini_models = list(
+            dict.fromkeys([Config.GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.5-flash-lite"])
+        )
+        endpoints = [False, True] if Config.GEMINI_API_KEY.startswith("AQ.") else [False]
+        for use_vertex in endpoints:
+            for gm in gemini_models:
+                try:
+                    text = await _call_gemini(
+                        messages, system_prompt, gm, image_bytes=image_bytes, use_vertex=use_vertex
+                    )
+                    tag = "Vertex" if use_vertex else "Gemini"
+                    return text, f"{tag} ({gm})"
+                except Exception as e:
+                    err = _safe_err(e)
+                    logger.warning(f"Gemini({'vertex' if use_vertex else 'studio'}) {gm} failed: {err}")
+                    errors.append(f"Gemini: {err}")
+                    if "401" in err or "403" in err:
+                        break
+
+    # 5. NVIDIA NIM (Last fallback)
+    if Config.NVIDIA_API_KEY:
+        try:
+            text = await _call_openai_compat(
+                "https://integrate.api.nvidia.com/v1",
+                Config.NVIDIA_API_KEY,
+                Config.NVIDIA_MODEL,
+                messages,
+                system_prompt,
+                timeout_s=35,
+            )
+            return text, f"NVIDIA ({Config.NVIDIA_MODEL})"
+        except Exception as e:
+            err = _safe_err(e)
+            logger.warning(f"NVIDIA failed: {err}")
+            errors.append(f"NVIDIA: {err}")
+
+    debug_summary = " | ".join(errors[:4]) or "No AI provider keys configured."
+    raise AIUnavailableError(
+        user_msg="AI servers are currently busy. Please try again in a moment.",
+        debug_msg=debug_summary,
+    )
+
+
+async def transcribe_voice(audio_bytes: bytes, filename: str = "voice.ogg") -> str:
+    """Free ultra-fast voice transcription via Groq Whisper."""
+    if not Config.GROQ_API_KEY:
+        raise RuntimeError("Voice transcription is not configured yet.")
+    headers = {"Authorization": f"Bearer {Config.GROQ_API_KEY}"}
+    files = {"file": (filename, audio_bytes, "audio/ogg")}
+    data = {
+        "model": "whisper-large-v3-turbo",
+        "prompt": "Hinglish, Hindi, or English conversation with AZAI assistant. Boss, bhai, kya haal hai, remind me.",
+    }
+    async with httpx.AsyncClient(timeout=45) as client:
+        r = await client.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers=headers,
+            files=files,
+            data=data,
+        )
+        r.raise_for_status()
+        return r.json().get("text", "").strip()
+
+
+async def detect_natural_intent(text: str) -> dict:
+    """
+    Lightweight intent detector so users can talk naturally without commands.
+    Returns: {"intent": "chat"|"img"|"video"|"search"|"yt"|"repo"|"remind", "arg": "..."}
+    """
+    t = text.strip()
+    tl = t.lower()
+
+    media_match = re.search(
+        r"(https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be|instagram\.com|instagr\.am)/\S+)",
+        t,
+    )
+    if media_match:
+        return {"intent": "media_link", "arg": media_match.group(1)}
+
+    gh_match = re.search(r"(https?://github\.com/[\w.-]+/[\w.-]+)", t)
+    if gh_match:
+        return {"intent": "repo", "arg": gh_match.group(1)}
+
+    if re.search(
+        r"\b(generate\s+(an?\s+)?image|create\s+(an?\s+)?(image|pic|picture|logo|poster)|"
+        r"draw\s+|pic\s+bana|photo\s+bana|image\s+bana|tasveer\s+bana)\b|"
+        r"(फोटो\s+बना|इमेज\s+बना|तस्वीर\s+बना)",
+        tl,
+    ):
+        return {"intent": "img", "arg": t}
+
+    if re.search(
+        r"\b(generate\s+(a\s+)?video|create\s+(a\s+)?video|video\s+bana|reel\s+bana)\b|"
+        r"(वीडियो\s+बना|रील\s+बना)",
+        tl,
+    ):
+        return {"intent": "video", "arg": t}
+
+    if re.search(
+        r"\b(remind\s+me|y[a]+d\s+dila\w*|alarm\s+laga\w*|reminder\s+set\w*|set\s+(?:a\s+)?reminder)|"
+        r"(याद\s+दिला|रिमाइंड|अलार्म\s+लगा)",
+        tl,
+    ) or (
+        re.search(r"\b\d{1,2}:\d{2}\b|\b\d{1,2}\s*(am|pm|baje)\b|(बजे|मिनट|मेट|घंट)", tl)
+        and re.search(
+            r"\b(message|massage|msg|ping|bolna|batana|bata|karna|krna|yaad|yad|call|wake|uthana)\b|"
+            r"(मैसेज|बताना|याद|कॉल|उठाना)",
+            tl,
+        )
+    ):
+        return {"intent": "remind", "arg": t}
+
+    if re.search(
+        r"\b(search\s+web|google\s+kar|latest\s+news|flight\s+book|flights?\s+from|"
+        r"book\s+(a\s+)?(flight|uber|cab|ticket|hotel)|sasti\s+flight|price\s+of|"
+        r"order\s+karna|buy\s+online)\b",
+        tl,
+    ):
+        return {"intent": "search", "arg": t}
+
+    return {"intent": "chat", "arg": t}
