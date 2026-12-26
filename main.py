@@ -1,5 +1,8 @@
 import asyncio
 import logging
+import signal
+from datetime import timezone
+
 import uvicorn
 from aiogram import Bot, Dispatcher
 from aiogram.types import BotCommand, BotCommandScopeDefault
@@ -9,6 +12,7 @@ from bot.handlers import router
 from bot.helpers import send_log
 from config import Config
 from database import db
+from ui.fonts import BRAND, stylize
 from web.app import web_app
 
 logging.basicConfig(
@@ -27,13 +31,14 @@ async def setup_public_commands(bot: Bot):
         BotCommand(command="plan", description="Upgrade plan (UPI / Stars)"),
         BotCommand(command="mode", description="Switch Auto Mode / Ask Mode"),
         BotCommand(command="verify", description="Verify email to unlock 7-day credits"),
+        BotCommand(command="daily", description="Claim +25 free daily credits"),
         BotCommand(command="refer", description="Invite friends & earn free credits"),
-        BotCommand(command="img", description="Generate AI image"),
+        BotCommand(command="img", description="Generate HD AI image"),
         BotCommand(command="video", description="Generate AI video"),
         BotCommand(command="search", description="Live web search & booking links"),
         BotCommand(command="yt", description="YouTube video summary & script"),
         BotCommand(command="repo", description="Analyze a public GitHub repo"),
-        BotCommand(command="remind", description="Set a smart reminder"),
+        BotCommand(command="remind", description="Set a smart IST reminder"),
         BotCommand(command="reset", description="Clear conversation memory"),
     ]
     await bot.set_my_commands(commands, scope=BotCommandScopeDefault())
@@ -45,20 +50,12 @@ async def reminder_worker(bot: Bot):
         try:
             await bot.send_message(
                 r["chat_id"],
-                f"<b>AZAI Reminder</b>\n\n{r['text']}",
+                f"<b>⏰ {BRAND} {stylize('Reminder')}</b>\n\n{r['text']}",
                 parse_mode="HTML",
             )
         except Exception:
             pass
         await db.mark_reminder_done(r["id"])
-
-
-async def run_web_server():
-    config = uvicorn.Config(
-        web_app, host="0.0.0.0", port=Config.PORT, log_level="warning"
-    )
-    server = uvicorn.Server(config)
-    await server.serve()
 
 
 async def main():
@@ -74,7 +71,7 @@ async def main():
 
     await setup_public_commands(bot)
 
-    scheduler = AsyncIOScheduler()
+    scheduler = AsyncIOScheduler(timezone=timezone.utc)
     scheduler.add_job(reminder_worker, "interval", seconds=30, args=[bot])
     scheduler.start()
 
@@ -83,19 +80,60 @@ async def main():
     await send_log(
         bot,
         (
-            f"<b>{Config.APP_NAME} v{Config.APP_VERSION} Started</b>\n"
-            f"Database: <b>{db_status}</b>\n"
-            f"Active AI Providers: <b>{providers}</b>\n"
-            f"Total Users: <b>{stats['total']}</b> | Paid: <b>{stats['paid']}</b>"
+            f"<b>🚀 {BRAND} v{Config.APP_VERSION} {stylize('Online')}</b>\n"
+            f"• <b>Database:</b> {db_status}\n"
+            f"• <b>Active AI Providers:</b> {providers}\n"
+            f"• <b>Total Users:</b> {stats['total']} | <b>Paid:</b> {stats['paid']}"
         ),
     )
-    logger.info(f"{Config.APP_NAME} online! Active providers: {providers}")
+    logger.info(f"{Config.APP_NAME} v{Config.APP_VERSION} online! Active providers: {providers}")
 
-    await asyncio.gather(
-        run_web_server(),
-        dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types()),
+    uv_config = uvicorn.Config(
+        web_app, host="0.0.0.0", port=Config.PORT, log_level="warning"
     )
+    server = uvicorn.Server(uv_config)
+    server.install_signal_handlers = lambda: None  # Let asyncio handle Ctrl+C cleanly
+
+    stop_event = asyncio.Event()
+
+    def _trigger_stop():
+        server.should_exit = True
+        stop_event.set()
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _trigger_stop)
+        except NotImplementedError:
+            pass
+
+    web_task = asyncio.create_task(server.serve())
+    poll_task = asyncio.create_task(
+        dp.start_polling(
+            bot,
+            allowed_updates=dp.resolve_used_update_types(),
+            handle_signals=False,
+        )
+    )
+
+    try:
+        await stop_event.wait()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        logger.info("Shutting down AZAI cleanly...")
+        server.should_exit = True
+        scheduler.shutdown(wait=False)
+        for task in (poll_task, web_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(poll_task, web_task, return_exceptions=True)
+        await bot.session.close()
+        logger.info("AZAI stopped cleanly.")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

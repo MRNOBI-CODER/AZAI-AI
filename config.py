@@ -12,7 +12,7 @@ def _bool(val: str, default: bool = False) -> bool:
 
 class Config:
     APP_NAME = "AZAI"
-    APP_VERSION = "1.0.0"
+    APP_VERSION = "2.0.0"
 
     # Telegram
     BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -23,13 +23,16 @@ class Config:
     BASE_URL = os.getenv("BASE_URL", "").strip().rstrip("/")
     PORT = int(os.getenv("PORT", "8000") or 8000)
 
+    # Default Timezone Offset in minutes (IST = +330 min = UTC+5:30)
+    TZ_OFFSET_MINUTES = int(os.getenv("TZ_OFFSET_MINUTES", "330") or 330)
+
     # MongoDB
     MONGO_URI = os.getenv("MONGO_URI", "").strip()
     MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "azai_bot").strip()
 
-    # AI Providers
+    # AI Providers (Updated 2026 Models)
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-    GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
+    GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 
     GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
     GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
@@ -59,6 +62,7 @@ class Config:
     RESET_DAYS = int(os.getenv("RESET_DAYS", "7") or 7)
     REFERRAL_BONUS_REFERRER = int(os.getenv("REFERRAL_BONUS_REFERRER", "100") or 100)
     REFERRAL_BONUS_FRIEND = int(os.getenv("REFERRAL_BONUS_FRIEND", "50") or 50)
+    DAILY_BONUS_CREDITS = int(os.getenv("DAILY_BONUS_CREDITS", "25") or 25)
     COOLDOWN_SECONDS = 3
 
     CREDIT_COSTS = {
@@ -66,6 +70,7 @@ class Config:
         "voice": 15,
         "search": 10,
         "vision": 25,
+        "doc": 25,
         "yt": 20,
         "zip": 40,
         "repo": 50,

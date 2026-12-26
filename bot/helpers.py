@@ -1,3 +1,4 @@
+import html
 import time
 from datetime import datetime, timezone
 from typing import Optional
@@ -9,6 +10,11 @@ from config import Config
 from database import db
 
 _COOLDOWNS: dict[int, float] = {}
+
+
+def esc(text: str) -> str:
+    """Safely escape user or AI text before inserting into HTML messages."""
+    return html.escape(str(text or ""))
 
 
 def is_owner(user_id: int) -> bool:
@@ -39,6 +45,52 @@ def format_countdown(reset_iso: str) -> str:
     hours = diff.seconds // 3600
     mins = (diff.seconds % 3600) // 60
     return f"{days}d {hours}h {mins}m"
+
+
+def split_long_text(text: str, limit: int = 3900) -> list[str]:
+    """Splits long AI replies cleanly on paragraph/line boundaries without cutting mid-word."""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    while text:
+        if len(text) <= limit:
+            chunks.append(text)
+            break
+        cut = text.rfind("\n\n", 0, limit)
+        if cut < limit // 2:
+            cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = text.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        chunks.append(text[:cut].strip())
+        text = text[cut:].strip()
+    return chunks
+
+
+async def send_long_text(
+    message: Message,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> None:
+    chunks = split_long_text(text)
+    for i, chunk in enumerate(chunks):
+        kb = reply_markup if i == len(chunks) - 1 else None
+        await message.answer(chunk, reply_markup=kb)
+
+
+async def edit_or_send_long(
+    status_msg: Message,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> None:
+    chunks = split_long_text(text)
+    first_kb = reply_markup if len(chunks) == 1 else None
+    await status_msg.edit_text(chunks[0], reply_markup=first_kb)
+    for i, chunk in enumerate(chunks[1:], start=1):
+        kb = reply_markup if i == len(chunks) - 1 else None
+        await status_msg.answer(chunk, reply_markup=kb)
 
 
 async def send_log(bot: Bot, text: str) -> None:

@@ -439,4 +439,34 @@ class Database:
         ]
 
 
+    async def get_recent_users(self, limit: int = 10) -> list[dict]:
+        if self.use_mongo:
+            cursor = self.db.users.find({}).sort("created_at", -1).limit(limit)
+            return await cursor.to_list(length=limit)
+        users = list(self._local["users"].values())
+        users.sort(key=lambda u: u.get("created_at", ""), reverse=True)
+        return users[:limit]
+
+    async def claim_daily_bonus(self, user_id: int, bonus: int) -> tuple[bool, str]:
+        """Returns (claimed, message_or_remaining)."""
+        user = await self.get_user(user_id)
+        if not user:
+            return False, "User not found."
+        now = utcnow()
+        last_iso = user.get("last_daily_claim")
+        if last_iso:
+            last_dt = datetime.fromisoformat(last_iso)
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=timezone.utc)
+            next_dt = last_dt + timedelta(hours=24)
+            if now < next_dt:
+                diff = next_dt - now
+                hrs = int(diff.total_seconds() // 3600)
+                mins = int((diff.total_seconds() % 3600) // 60)
+                return False, f"{hrs}h {mins}m"
+        await self.inc_user(user_id, {"credits": bonus})
+        await self.update_user(user_id, {"last_daily_claim": now.isoformat()})
+        return True, "ok"
+
+
 db = Database()
