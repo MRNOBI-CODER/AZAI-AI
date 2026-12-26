@@ -1,0 +1,11 @@
+services:
+  azai:
+    build: .
+    container_name: azai-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${PORT:-8000}:${PORT:-8000}"
+    volumes:
+      - ./data:/app/data

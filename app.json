@@ -1,0 +1,72 @@
+{
+  "name": "AZAI Personal AI Agent",
+  "description": "AZAI v1.0 - Multi-provider AI Telegram Bot with Email OTP + Device Fingerprint anti-abuse, MongoDB, Weekly Credits, Referrals, UPI/Stars billing, and Hidden Owner Controls.",
+  "keywords": ["telegram", "ai", "bot", "gemini", "groq", "mongodb", "fastapi", "azai"],
+  "stack": "heroku-24",
+  "env": {
+    "BOT_TOKEN": {
+      "description": "Telegram Bot Token from @BotFather",
+      "required": true
+    },
+    "OWNER_ID": {
+      "description": "Your numeric Telegram User ID from @userinfobot",
+      "required": true
+    },
+    "LOG_CHAT_ID": {
+      "description": "Private Telegram Group/Channel ID for live logs (e.g. -1001234567890)",
+      "required": false
+    },
+    "BASE_URL": {
+      "description": "Your Heroku/VPS public URL (e.g. https://your-azai-app.herokuapp.com) for 1-Tap Device Fingerprint Verification",
+      "required": false
+    },
+    "MONGO_URI": {
+      "description": "MongoDB Atlas Connection URI (free tier supported)",
+      "required": false
+    },
+    "GEMINI_API_KEY": {
+      "description": "Free Google AI Studio API Key (aistudio.google.com)",
+      "required": false
+    },
+    "GROQ_API_KEY": {
+      "description": "Free Groq API Key (console.groq.com) for fast chat + voice",
+      "required": false
+    },
+    "OPENROUTER_API_KEY": {
+      "description": "Optional free OpenRouter API Key (openrouter.ai)",
+      "required": false
+    },
+    "NVIDIA_API_KEY": {
+      "description": "Optional free NVIDIA NIM API Key (build.nvidia.com)",
+      "required": false
+    },
+    "HF_API_KEY": {
+      "description": "Optional free Hugging Face token (huggingface.co) for image/video",
+      "required": false
+    },
+    "SMTP_EMAIL": {
+      "description": "Your free Gmail address used to send 6-digit OTP emails",
+      "required": false
+    },
+    "SMTP_APP_PASSWORD": {
+      "description": "16-character Google App Password for SMTP_EMAIL",
+      "required": false
+    },
+    "UPI_ID": {
+      "description": "Your UPI ID for Pro/Max payments (e.g. name@upi)",
+      "required": false
+    },
+    "UPI_NAME": {
+      "description": "Display name shown on UPI QR (e.g. AZAI Pro)",
+      "value": "AZAI"
+    },
+    "REQUIRE_FINGERPRINT": {
+      "description": "Enable 1-Tap Device Fingerprint & IP anti-abuse check (true/false)",
+      "value": "true"
+    },
+    "ENABLE_STARS": {
+      "description": "Enable Telegram Stars payment option (true/false)",
+      "value": "true"
+    }
+  }
+}

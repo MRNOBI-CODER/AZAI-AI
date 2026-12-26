@@ -1,0 +1,136 @@
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def _bool(val: str, default: bool = False) -> bool:
+    if val is None:
+        return default
+    return str(val).strip().lower() in {"1", "true", "yes", "on"}
+
+
+class Config:
+    APP_NAME = "AZAI"
+    APP_VERSION = "1.0.0"
+
+    # Telegram
+    BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+    OWNER_ID = int(os.getenv("OWNER_ID", "0") or 0)
+    LOG_CHAT_ID = int(os.getenv("LOG_CHAT_ID", "0") or 0)
+
+    # Web / Server
+    BASE_URL = os.getenv("BASE_URL", "").strip().rstrip("/")
+    PORT = int(os.getenv("PORT", "8000") or 8000)
+
+    # MongoDB
+    MONGO_URI = os.getenv("MONGO_URI", "").strip()
+    MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "azai_bot").strip()
+
+    # AI Providers
+    GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+    GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
+
+    GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+    GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+
+    OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+    OPENROUTER_MODEL = os.getenv(
+        "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
+    ).strip()
+
+    NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
+    NVIDIA_MODEL = os.getenv(
+        "NVIDIA_MODEL", "meta/llama-3.3-70b-instruct"
+    ).strip()
+
+    HF_API_KEY = os.getenv("HF_API_KEY", "").strip()
+    FAL_API_KEY = os.getenv("FAL_API_KEY", "").strip()
+
+    # Verification & Anti-Abuse
+    SMTP_EMAIL = os.getenv("SMTP_EMAIL", "").strip()
+    SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "").replace(" ", "").strip()
+    REQUIRE_FINGERPRINT = _bool(os.getenv("REQUIRE_FINGERPRINT", "true"), True)
+    MAX_ACCOUNTS_PER_IP = int(os.getenv("MAX_ACCOUNTS_PER_IP", "2") or 2)
+    TRIAL_MESSAGES = int(os.getenv("TRIAL_MESSAGES", "3") or 3)
+
+    # Credits & Plans
+    FREE_WEEKLY_CREDITS = int(os.getenv("FREE_WEEKLY_CREDITS", "500") or 500)
+    RESET_DAYS = int(os.getenv("RESET_DAYS", "7") or 7)
+    REFERRAL_BONUS_REFERRER = int(os.getenv("REFERRAL_BONUS_REFERRER", "100") or 100)
+    REFERRAL_BONUS_FRIEND = int(os.getenv("REFERRAL_BONUS_FRIEND", "50") or 50)
+    COOLDOWN_SECONDS = 3
+
+    CREDIT_COSTS = {
+        "chat": 15,
+        "voice": 15,
+        "search": 10,
+        "vision": 25,
+        "yt": 20,
+        "zip": 40,
+        "repo": 50,
+        "img": 100,
+        "video": 150,
+        "remind": 5,
+    }
+
+    PLANS = {
+        "free": {
+            "name": "Free Plan",
+            "price_inr": 0,
+            "stars": 0,
+            "credits": FREE_WEEKLY_CREDITS,
+            "days": RESET_DAYS,
+            "ref_upgrade_bonus": 0,
+        },
+        "mini": {
+            "name": "Mini Plan",
+            "price_inr": 49,
+            "stars": 60,
+            "credits": 2000,
+            "days": 30,
+            "ref_upgrade_bonus": 400,
+        },
+        "pro": {
+            "name": "Pro Plan",
+            "price_inr": 99,
+            "stars": 120,
+            "credits": 5000,
+            "days": 30,
+            "ref_upgrade_bonus": 1000,
+        },
+        "max": {
+            "name": "Max Plan",
+            "price_inr": 249,
+            "stars": 300,
+            "credits": 15000,
+            "days": 30,
+            "ref_upgrade_bonus": 3000,
+        },
+    }
+
+    # Payments
+    UPI_ID = os.getenv("UPI_ID", "").strip()
+    UPI_NAME = os.getenv("UPI_NAME", "AZAI").strip()
+    ENABLE_STARS = _bool(os.getenv("ENABLE_STARS", "true"), True)
+
+    # Disposable Email Domains (Blocked)
+    BLOCKED_EMAIL_DOMAINS = {
+        "tempmail.com", "temp-mail.org", "10minutemail.com", "guerrillamail.com",
+        "mailinator.com", "yopmail.com", "throwaway.email", "getnada.com",
+        "sharklasers.com", "trashmail.com", "dispostable.com", "fakeinbox.com",
+        "maildrop.cc", "mohmal.com", "emailondeck.com", "mintemail.com",
+    }
+
+    @classmethod
+    def active_providers(cls) -> list[str]:
+        providers = []
+        if cls.GEMINI_API_KEY:
+            providers.append("Gemini")
+        if cls.GROQ_API_KEY:
+            providers.append("Groq")
+        if cls.OPENROUTER_API_KEY:
+            providers.append("OpenRouter")
+        if cls.NVIDIA_API_KEY:
+            providers.append("NVIDIA NIM")
+        return providers
