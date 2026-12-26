@@ -1,0 +1,1494 @@
+from datetime import datetime, timezone
+import asyncio
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from aiogram import Bot, F, Router
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    ChatMemberUpdated,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LabeledPrice,
+    Message,
+    PreCheckoutQuery,
+)
+
+from bot.helpers import (
+    check_cooldown,
+    format_countdown,
+    is_owner,
+    send_log,
+    send_with_custom_media,
+)
+from config import Config
+from database import db, utcnow
+from services.ai_router import AIUnavailableError, detect_natural_intent, generate_reply, transcribe_voice, _safe_err
+from services.payments import generate_upi_qr
+from services.tools import (
+    LOCAL_TZ,
+    analyze_github_repo,
+    analyze_youtube,
+    build_project_zip,
+    generate_image,
+    generate_video,
+    parse_reminder_time,
+    extract_document_text,
+    run_diagnostics,
+    web_search_and_links,
+)
+from services.verification import generate_otp, is_valid_email, send_otp_email
+from ui.fonts import BRAND, DIV, stylize
+
+router = Router()
+
+AWAITING_EMAIL: set[int] = set()
+AWAITING_OTP: set[int] = set()
+AWAITING_UPI_PROOF: dict[int, str] = {}
+PENDING_CONFIRM: dict[int, dict] = {}
+
+
+# ===========================================================================
+# Access & Quota Guard
+# ===========================================================================
+async def guard_access(message: Message, feature: str) -> Optional[dict]:
+    uid = message.from_user.id
+    chat_type = message.chat.type
+
+    if chat_type in ("group", "supergroup") and not is_owner(uid):
+        return None
+
+    user, _ = await db.ensure_user(
+        uid, message.from_user.username or "", message.from_user.full_name or ""
+    )
+    if user.get("is_banned"):
+        await message.answer("Your access to AZAI has been restricted by the administrator.")
+        return None
+
+    user = await db.check_and_reset_quota(user)
+
+    rem = check_cooldown(uid)
+    if rem > 0:
+        await message.answer(f"Please wait {rem:.0f}s before sending your next request.")
+        return None
+
+    if is_owner(uid) or user.get("is_vip"):
+        return user
+
+    if not user.get("verified"):
+        if user.get("trial_used", 0) >= Config.TRIAL_MESSAGES:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text=f"🔐 {stylize('Verify Gmail & Unlock Free Credits')}", callback_data="start_verify")]
+                ]
+            )
+            await send_with_custom_media(
+                message,
+                "verify_pic",
+                (
+                    f"<b>🔐 {stylize('Free Trial Completed')} ({Config.TRIAL_MESSAGES}/{Config.TRIAL_MESSAGES})</b>\n"
+                    f"{DIV}\n"
+                    f"Verify your email with a quick 6-digit OTP to unlock "
+                    f"<b>{await db.get_free_limit()} Free Credits</b> every {Config.RESET_DAYS} days.\n"
+                    f"No passwords or Google login required."
+                ),
+                reply_markup=kb,
+            )
+            return None
+        await db.inc_user(uid, {"trial_used": 1})
+
+    cost = Config.CREDIT_COSTS.get(feature, 15)
+    if user.get("credits", 0) < cost:
+        countdown = format_countdown(user["reset_at"])
+        me = await message.bot.get_me()
+        ref_link = f"https://t.me/{me.username}?start=ref_{uid}"
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=f"⚡ {stylize('Upgrade Plan (Pro / Max)')}", callback_data="open_plans")],
+                [
+                    InlineKeyboardButton(
+                        text=f"🎁 {stylize('Refer Friends (+100 Credits)')}",
+                        url=f"https://t.me/share/url?url={ref_link}&text=Try%20AZAI%20-%20Next-Gen%20AI%20Assistant!",
+                    )
+                ],
+            ]
+        )
+        await send_with_custom_media(
+            message,
+            "limit_pic",
+            (
+                f"<b>⚡ {stylize('Credit Limit Reached')}</b>\n"
+                f"{DIV}\n"
+                f"This action requires <b>{cost} credits</b>, and you have <b>{user.get('credits', 0)}</b> left.\n"
+                f"Next free reset: <b>{countdown}</b>\n\n"
+                f"Upgrade your plan for higher limits, or invite friends to earn free credits instantly."
+            ),
+            reply_markup=kb,
+        )
+        return None
+
+    return user
+
+
+async def charge_credits(bot: Bot, user: dict, feature: str, preview: str) -> None:
+    uid = user["user_id"]
+    cost = Config.CREDIT_COSTS.get(feature, 15)
+    if not (is_owner(uid) or user.get("is_vip")):
+        await db.inc_user(uid, {"credits": -cost, "total_requests": 1})
+        left = max(0, user.get("credits", 0) - cost)
+    else:
+        await db.inc_user(uid, {"total_requests": 1})
+        left = "Unlimited"
+
+    await send_log(
+        bot,
+        f"<b>#{feature.upper()}</b> | User: <code>{uid}</code> (@{user.get('username') or 'none'})\n"
+        f"Credits Left: <b>{left}</b>\n"
+        f"Prompt: <code>{preview[:120]}</code>",
+    )
+
+
+# ===========================================================================
+# Viral Group Chat Marketing Handler
+# ===========================================================================
+@router.my_chat_member()
+async def on_added_to_group(event: ChatMemberUpdated, bot: Bot):
+    chat = event.chat
+    if chat.type not in ("group", "supergroup"):
+        return
+    if event.new_chat_member.status not in ("member", "administrator"):
+        return
+
+    adder = event.from_user
+    if is_owner(adder.id):
+        await bot.send_message(
+            chat.id,
+            f"<b>⚡ {BRAND} {stylize('Online')}</b> — Owner mode active in this group.",
+            parse_mode="HTML",
+        )
+        return
+
+    if await db.has_sent_group_promo(chat.id):
+        return
+    await db.mark_group_promo_sent(chat.id)
+
+    me = await bot.get_me()
+    ref_url = f"https://t.me/{me.username}?start=ref_{adder.id}"
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"🚀 {stylize('Try AZAI Free in DM')}", url=ref_url)]
+        ]
+    )
+    await bot.send_message(
+        chat.id,
+        (
+            f"<b>✨ {stylize('Meet AZAI — Personal AI Agent')}</b>\n"
+            f"{DIV}\n"
+            f"Smart Chat • AI Images & Video • Code & Repo Analysis • Web Search • Reminders\n\n"
+            f"<i>AZAI operates privately in DM for your privacy and speed. Tap below to start with bonus credits!</i>"
+        ),
+        parse_mode="HTML",
+        reply_markup=kb,
+    )
+    await send_log(
+        bot,
+        f"<b>#GROUP_PROMO</b> | Added to <b>{chat.title}</b> (<code>{chat.id}</code>) "
+        f"by <code>{adder.id}</code> (@{adder.username or 'none'})",
+    )
+
+
+# ===========================================================================
+# Public User Commands
+# ===========================================================================
+@router.message(CommandStart())
+async def cmd_start(message: Message, bot: Bot):
+    uid = message.from_user.id
+    if message.chat.type != "private" and not is_owner(uid):
+        return
+
+    args = message.text.split(maxsplit=1)
+    ref_id = None
+    if len(args) > 1 and args[1].startswith("ref_"):
+        try:
+            ref_id = int(args[1].replace("ref_", "").strip())
+        except ValueError:
+            pass
+
+    user, is_new = await db.ensure_user(
+        uid, message.from_user.username or "", message.from_user.full_name or "", referred_by=ref_id
+    )
+    user = await db.check_and_reset_quota(user)
+
+    if is_new:
+        await send_log(
+            bot,
+            f"<b>#NEW_USER</b>\nName: {message.from_user.full_name}\n"
+            f"Username: @{message.from_user.username or 'none'}\n"
+            f"ID: <code>{uid}</code>\nReferred By: <code>{ref_id or 'Direct'}</code>",
+        )
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=f"👤 {stylize('Profile & Credits')}", callback_data="open_profile"),
+                InlineKeyboardButton(text=f"⚡ {stylize('Upgrade Plan')}", callback_data="open_plans"),
+            ],
+            [
+                InlineKeyboardButton(text=f"⚙️ {stylize('Action Mode')}", callback_data="toggle_mode"),
+                InlineKeyboardButton(text=f"🎁 {stylize('Refer & Earn')}", callback_data="open_refer"),
+            ],
+        ]
+    )
+    caption = (
+        f"<b>⚡ {stylize('Welcome to AZAI')}</b>\n"
+        f"{DIV}\n"
+        f"Your personal AI agent for smart conversations, coding, AI images & video, "
+        f"web research, YouTube scripts, GitHub analysis, and smart reminders.\n\n"
+        f"Just type naturally in English, Hinglish, or any language—no commands required.\n"
+        f"Use /help to view commands and credit rates."
+    )
+    await send_with_custom_media(message, "start_pic", caption, reply_markup=kb)
+
+
+@router.message(Command("help"))
+async def cmd_help(message: Message):
+    if message.chat.type != "private" and not is_owner(message.from_user.id):
+        return
+    c = Config.CREDIT_COSTS
+    text = (
+        f"<b>📘 {BRAND} — {stylize('Features & Credit Guide')}</b>\n"
+        f"{DIV}\n"
+        f"• <b>Smart Chat & Voice:</b> Type or send a voice note ({c['chat']} credits)\n"
+        f"• <b>Image Vision:</b> Send any photo/screenshot with a question ({c['vision']} credits)\n"
+        f"• /img &lt;prompt&gt; — Generate AI images ({c['img']} credits)\n"
+        f"• /video &lt;prompt&gt; — Generate short AI video ({c['video']} credits)\n"
+        f"• /search &lt;query&gt; — Web search + Flight/Cab/Shopping links ({c['search']} credits)\n"
+        f"• /yt &lt;url&gt; — YouTube summary, script & SEO tags ({c['yt']} credits)\n"
+        f"• /repo &lt;github_url&gt; — Analyze any public GitHub repo ({c['repo']} credits)\n"
+        f"• /remind &lt;time&gt; &lt;task&gt; — Set smart reminders ({c['remind']} credits)\n"
+        f"• /mode — Switch between Auto Mode & Ask Mode\n"
+        f"{DIV}\n"
+        f"/profile • /plan • /refer • /verify • /reset"
+    )
+    await message.answer(text, parse_mode="HTML")
+
+
+@router.message(Command("profile"))
+async def cmd_profile(message: Message):
+    if message.chat.type != "private" and not is_owner(message.from_user.id):
+        return
+    await _send_profile(message, message.from_user.id)
+
+
+async def _send_profile(target_msg: Message, uid: int):
+    user = await db.get_user(uid)
+    if not user:
+        return
+    user = await db.check_and_reset_quota(user)
+    unlimited = is_owner(uid) or user.get("is_vip")
+    credits_str = "Unlimited" if unlimited else f"{user.get('credits', 0)} / {user.get('credits_max', 500)}"
+    reset_str = "Never (VIP/Owner)" if unlimited else format_countdown(user["reset_at"])
+    verified_str = "Verified" if user.get("verified") else f"Trial ({user.get('trial_used', 0)}/{Config.TRIAL_MESSAGES})"
+    mode_str = "Auto Mode" if user.get("action_mode", "auto") == "auto" else "Ask Mode"
+
+    text = (
+        f"<b>👤 {BRAND} {stylize('Account Profile')}</b>\n"
+        f"{DIV}\n"
+        f"• <b>User ID:</b> <code>{uid}</code>\n"
+        f"• <b>Plan:</b> {user.get('plan', 'free').upper()}\n"
+        f"• <b>Status:</b> {verified_str}\n"
+        f"• <b>Credits:</b> {credits_str}\n"
+        f"• <b>Next Reset:</b> {reset_str}\n"
+        f"• <b>Action Mode:</b> {mode_str}\n"
+        f"• <b>Referrals:</b> {user.get('referrals_count', 0)}"
+    )
+    await target_msg.answer(text, parse_mode="HTML")
+
+
+@router.message(Command("daily"))
+async def cmd_daily(message: Message):
+    uid = message.from_user.id
+    user, _ = await db.ensure_user(uid, message.from_user.username or "", message.from_user.full_name or "")
+    if not (is_owner(uid) or user.get("is_vip") or user.get("verified")):
+        await message.answer("Verify your email first with /verify to unlock daily free credits.")
+        return
+    if is_owner(uid) or user.get("is_vip"):
+        await message.answer(f"<b>🎯 {stylize('Daily Bonus')}</b>\nYou already have Unlimited access!", parse_mode="HTML")
+        return
+    ok, info = await db.claim_daily_bonus(uid, Config.DAILY_BONUS_CREDITS)
+    if ok:
+        await message.answer(
+            f"<b>🎯 {stylize('Daily Bonus Claimed')}!</b>\n{DIV}\n"
+            f"Added <b>+{Config.DAILY_BONUS_CREDITS} credits</b> to your account. Come back in 24 hours for more!",
+            parse_mode="HTML",
+        )
+    else:
+        await message.answer(
+            f"<b>⏳ {stylize('Already Claimed')}</b>\nCome back in <b>{info}</b> to claim your next +{Config.DAILY_BONUS_CREDITS} credits.",
+            parse_mode="HTML",
+        )
+
+@router.message(Command("mode"))
+async def cmd_mode(message: Message):
+    if message.chat.type != "private" and not is_owner(message.from_user.id):
+        return
+    await _toggle_mode(message, message.from_user.id)
+
+
+async def _toggle_mode(target_msg: Message, uid: int):
+    user = await db.get_user(uid)
+    if not user:
+        return
+    new_mode = "ask" if user.get("action_mode", "auto") == "auto" else "auto"
+    await db.update_user(uid, {"action_mode": new_mode})
+    label = (
+        f"<b>⚙️ {stylize('Auto Mode Enabled')}</b>\nAZAI will execute tasks automatically without asking every time."
+        if new_mode == "auto"
+        else f"<b>⚙️ {stylize('Ask Mode Enabled')}</b>\nAZAI will confirm credit cost before running heavy tools."
+    )
+    await target_msg.answer(label, parse_mode="HTML")
+
+
+@router.message(Command("reset"))
+async def cmd_reset(message: Message):
+    if message.chat.type != "private" and not is_owner(message.from_user.id):
+        return
+    await db.clear_history(message.from_user.id)
+    await message.answer("Conversation memory cleared.")
+
+
+@router.message(Command("refer"))
+async def cmd_refer(message: Message):
+    if message.chat.type != "private" and not is_owner(message.from_user.id):
+        return
+    await _send_refer(message, message.from_user.id)
+
+
+async def _send_refer(target_msg: Message, uid: int):
+    me = await target_msg.bot.get_me()
+    ref_link = f"https://t.me/{me.username}?start=ref_{uid}"
+    user = await db.get_user(uid)
+    count = user.get("referrals_count", 0) if user else 0
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"📤 {stylize('Share Referral Link')}",
+                    url=f"https://t.me/share/url?url={ref_link}&text=Try%20AZAI%20-%20Next-Gen%20AI%20Assistant!",
+                )
+            ]
+        ]
+    )
+    await target_msg.answer(
+        (
+            f"<b>🎁 {stylize('Refer & Earn Free Credits')}</b>\n"
+            f"{DIV}\n"
+            f"• <b>Per Verified Friend:</b> +{Config.REFERRAL_BONUS_REFERRER} credits (Friend gets +{Config.REFERRAL_BONUS_FRIEND})\n"
+            f"• <b>When Friend Upgrades:</b> +20% bonus credits (up to +3,000 credits)\n"
+            f"• <b>Your Total Referrals:</b> {count}\n\n"
+            f"<b>Your Link:</b>\n<code>{ref_link}</code>"
+        ),
+        parse_mode="HTML",
+        reply_markup=kb,
+    )
+
+
+# ===========================================================================
+# Verification Flow
+# ===========================================================================
+@router.message(Command("verify"))
+async def cmd_verify(message: Message):
+    if message.chat.type != "private":
+        return
+    await _start_verify_flow(message, message.from_user.id)
+
+
+async def _start_verify_flow(target_msg: Message, uid: int):
+    user = await db.get_user(uid)
+    if user and user.get("verified"):
+        await target_msg.answer("Your account is already verified.")
+        return
+    AWAITING_EMAIL.add(uid)
+    AWAITING_OTP.discard(uid)
+    await target_msg.answer(
+        f"<b>🔐 {stylize('Email Verification')}</b>\n"
+        f"{DIV}\n"
+        f"Please send your valid Gmail / Outlook address to receive a 6-digit OTP.\n"
+        f"<i>Temporary/disposable emails are not accepted.</i>",
+        parse_mode="HTML",
+    )
+
+
+# ===========================================================================
+# Plans & Billing
+# ===========================================================================
+@router.message(Command("plan", "upgrade"))
+async def cmd_plan(message: Message):
+    if message.chat.type != "private" and not is_owner(message.from_user.id):
+        return
+    await _send_plans(message)
+
+
+async def _send_plans(target_msg: Message):
+    p = Config.PLANS
+    rows = [
+        [InlineKeyboardButton(text=f"⚡ {stylize('Mini')} — ₹{p['mini']['price_inr']}/mo (2,000 cr)", callback_data="buy_upi:mini")],
+        [InlineKeyboardButton(text=f"🚀 {stylize('Pro')} — ₹{p['pro']['price_inr']}/mo (5,000 cr)", callback_data="buy_upi:pro")],
+        [InlineKeyboardButton(text=f"👑 {stylize('Max')} — ₹{p['max']['price_inr']}/mo (15,000 cr)", callback_data="buy_upi:max")],
+    ]
+    if Config.ENABLE_STARS:
+        rows.append(
+            [
+                InlineKeyboardButton(text=f"⭐ {stylize('Pro')} ({p['pro']['stars']} Stars)", callback_data="buy_stars:pro"),
+                InlineKeyboardButton(text=f"⭐ {stylize('Max')} ({p['max']['stars']} Stars)", callback_data="buy_stars:max"),
+            ]
+        )
+    rows.append([InlineKeyboardButton(text=f"🎁 {stylize('Refer Friends for Free Credits')}", callback_data="open_refer")])
+    caption = (
+        f"<b>💎 {BRAND} {stylize('Subscription Plans')}</b>\n"
+        f"{DIV}\n"
+        f"• <b>Free:</b> {p['free']['credits']} credits / {Config.RESET_DAYS} days\n"
+        f"• <b>Mini (₹{p['mini']['price_inr']}/mo):</b> {p['mini']['credits']:,} credits / 30 days\n"
+        f"• <b>Pro (₹{p['pro']['price_inr']}/mo):</b> {p['pro']['credits']:,} credits / 30 days + Priority Models\n"
+        f"• <b>Max (₹{p['max']['price_inr']}/mo):</b> {p['max']['credits']:,} credits / 30 days + Fastest Priority\n\n"
+        f"Select a plan below to pay via UPI QR or Telegram Stars."
+    )
+    await send_with_custom_media(
+        target_msg, "upgrade_pic", caption, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+    )
+
+
+async def _activate_plan(bot: Bot, user_id: int, plan_key: str) -> None:
+    plan = Config.PLANS[plan_key]
+    new_reset = (datetime.now(timezone.utc) + timedelta(days=plan["days"])).isoformat()
+    await db.update_user(
+        user_id,
+        {
+            "plan": plan_key,
+            "credits": plan["credits"],
+            "credits_max": plan["credits"],
+            "reset_at": new_reset,
+            "verified": True,
+        },
+    )
+    user = await db.get_user(user_id)
+    ref_by = user.get("referred_by") if user else None
+    bonus = plan.get("ref_upgrade_bonus", 0)
+    if ref_by and bonus > 0:
+        await db.inc_user(ref_by, {"credits": bonus})
+        try:
+            await bot.send_message(
+                ref_by,
+                f"<b>🎁 {stylize('Referral Bonus')}!</b>\nYour invited friend upgraded to <b>{plan['name']}</b>. "
+                f"<b>+{bonus:,} credits</b> have been added to your account!",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+    try:
+        await bot.send_message(
+            user_id,
+            f"<b>✅ {stylize('Plan Activated')}</b>\n{DIV}\nYour <b>{plan['name']}</b> is now active with "
+            f"<b>{plan['credits']:,} credits</b> for {plan['days']} days.",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+
+@router.pre_checkout_query()
+async def on_pre_checkout(query: PreCheckoutQuery):
+    await query.answer(ok=True)
+
+
+@router.message(F.successful_payment)
+async def on_successful_stars_payment(message: Message, bot: Bot):
+    payload = message.successful_payment.invoice_payload
+    plan_key = payload.replace("stars_", "")
+    if plan_key in Config.PLANS:
+        await _activate_plan(bot, message.from_user.id, plan_key)
+        await send_log(
+            bot,
+            f"<b>#STARS_PAYMENT</b> | User <code>{message.from_user.id}</code> bought <b>{plan_key.upper()}</b>",
+        )
+
+
+# ===========================================================================
+# Feature Commands
+# ===========================================================================
+async def _exec_feature(message: Message, bot: Bot, user: dict, feature: str, arg: str):
+    uid = user["user_id"]
+    if feature == "img":
+        await bot.send_chat_action(message.chat.id, "upload_photo")
+        status = await message.answer("Generating HD image...")
+        try:
+            img_bytes = await generate_image(arg)
+            await charge_credits(bot, user, "img", arg)
+            await message.answer_photo(
+                BufferedInputFile(img_bytes, filename="azai_image.png"),
+                caption=f"<b>🎨 {stylize('Generated by AZAI')}</b>\nPrompt: {esc(arg[:200])}",
+                parse_mode="HTML",
+            )
+            await status.delete()
+        except Exception as e:
+            await send_log(bot, f"<b>#IMG_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+            await status.edit_text("Image generation is temporarily busy. Your credits were not deducted.")
+
+    elif feature == "video":
+        await bot.send_chat_action(message.chat.id, "upload_video")
+        status = await message.answer("Generating AI video (this may take 30-60s)...")
+        try:
+            vid_bytes = await generate_video(arg)
+            await charge_credits(bot, user, "video", arg)
+            await message.answer_video(
+                BufferedInputFile(vid_bytes, filename="azai_video.mp4"),
+                caption=f"<b>🎬 {stylize('Generated by AZAI')}</b>\nPrompt: {esc(arg[:200])}",
+                parse_mode="HTML",
+            )
+            await status.delete()
+        except Exception as e:
+            await send_log(bot, f"<b>#VIDEO_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+            msg = str(e) if isinstance(e, RuntimeError) and "http" not in str(e).lower() else "Video generation is currently busy. Your credits were not deducted."
+            await status.edit_text(msg)
+
+    elif feature == "search":
+        await bot.send_chat_action(message.chat.id, "typing")
+        status = await message.answer("Searching live web...")
+        try:
+            reply, buttons = await web_search_and_links(arg, is_owner=is_owner(uid))
+            await charge_credits(bot, user, "search", arg)
+            kb = (
+                InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text=t, url=u)] for t, u in buttons]
+                )
+                if buttons
+                else None
+            )
+            await edit_or_send_long(status, reply, reply_markup=kb)
+        except AIUnavailableError as e:
+            await send_log(bot, f"<b>#SEARCH_ERROR</b> | User <code>{uid}</code>\n<code>{e.debug_msg}</code>")
+            await status.edit_text(e.user_msg)
+        except Exception as e:
+            await send_log(bot, f"<b>#SEARCH_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+            await status.edit_text("Live web search is temporarily busy. Please try again.")
+
+    elif feature == "yt":
+        await bot.send_chat_action(message.chat.id, "typing")
+        status = await message.answer("Analyzing YouTube video...")
+        try:
+            reply = await analyze_youtube(arg, is_owner=is_owner(uid))
+            await charge_credits(bot, user, "yt", arg)
+            await edit_or_send_long(status, reply)
+        except AIUnavailableError as e:
+            await send_log(bot, f"<b>#YT_ERROR</b> | User <code>{uid}</code>\n<code>{e.debug_msg}</code>")
+            await status.edit_text(e.user_msg)
+        except Exception as e:
+            await send_log(bot, f"<b>#YT_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+            msg = str(e) if isinstance(e, RuntimeError) and "http" not in str(e).lower() else "Could not analyze this YouTube video right now."
+            await status.edit_text(msg)
+
+    elif feature == "repo":
+        await bot.send_chat_action(message.chat.id, "typing")
+        status = await message.answer("Inspecting GitHub repository...")
+        try:
+            reply = await analyze_github_repo(arg, is_owner=is_owner(uid))
+            await charge_credits(bot, user, "repo", arg)
+            await edit_or_send_long(status, reply)
+        except AIUnavailableError as e:
+            await send_log(bot, f"<b>#REPO_ERROR</b> | User <code>{uid}</code>\n<code>{e.debug_msg}</code>")
+            await status.edit_text(e.user_msg)
+        except Exception as e:
+            await send_log(bot, f"<b>#REPO_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+            msg = str(e) if isinstance(e, RuntimeError) and "http" not in str(e).lower() else "Could not inspect this repository right now."
+            await status.edit_text(msg)
+
+    elif feature == "remind":
+        run_at_utc, task_text = parse_reminder_time(arg)
+        run_at_local = run_at_utc.astimezone(LOCAL_TZ)
+        await db.add_reminder(user["user_id"], message.chat.id, task_text, run_at_utc.isoformat())
+        await charge_credits(bot, user, "remind", task_text)
+        await message.answer(
+            f"<b>⏰ {stylize('Reminder Scheduled')}</b>\n"
+            f"{DIV}\n"
+            f"• <b>Task:</b> {task_text}\n"
+            f"• <b>Time (IST):</b> <code>{run_at_local.strftime('%d %b %Y, %I:%M %p')}</code>",
+            parse_mode="HTML",
+        )
+
+
+@router.message(Command("img"))
+async def cmd_img(message: Message, bot: Bot):
+    arg = message.text.partition(" ")[2].strip()
+    if not arg:
+        await message.answer("Usage: <code>/img futuristic cyberpunk car at night</code>", parse_mode="HTML")
+        return
+    user = await guard_access(message, "img")
+    if user:
+        await _exec_feature(message, bot, user, "img", arg)
+
+
+@router.message(Command("video"))
+async def cmd_video(message: Message, bot: Bot):
+    arg = message.text.partition(" ")[2].strip()
+    if not arg:
+        await message.answer("Usage: <code>/video cinematic drone shot over mountains</code>", parse_mode="HTML")
+        return
+    user = await guard_access(message, "video")
+    if user:
+        await _exec_feature(message, bot, user, "video", arg)
+
+
+@router.message(Command("search"))
+async def cmd_search(message: Message, bot: Bot):
+    arg = message.text.partition(" ")[2].strip()
+    if not arg:
+        await message.answer("Usage: <code>/search cheap flights Patna to Delhi</code>", parse_mode="HTML")
+        return
+    user = await guard_access(message, "search")
+    if user:
+        await _exec_feature(message, bot, user, "search", arg)
+
+
+@router.message(Command("yt"))
+async def cmd_yt(message: Message, bot: Bot):
+    arg = message.text.partition(" ")[2].strip()
+    if not arg:
+        await message.answer("Usage: <code>/yt https://youtube.com/watch?v=...</code>", parse_mode="HTML")
+        return
+    user = await guard_access(message, "yt")
+    if user:
+        await _exec_feature(message, bot, user, "yt", arg)
+
+
+@router.message(Command("repo"))
+async def cmd_repo(message: Message, bot: Bot):
+    arg = message.text.partition(" ")[2].strip()
+    if not arg:
+        await message.answer("Usage: <code>/repo https://github.com/owner/repo</code>", parse_mode="HTML")
+        return
+    user = await guard_access(message, "repo")
+    if user:
+        await _exec_feature(message, bot, user, "repo", arg)
+
+
+@router.message(Command("remind"))
+async def cmd_remind(message: Message, bot: Bot):
+    arg = message.text.partition(" ")[2].strip()
+    if not arg:
+        await message.answer("Usage: <code>/remind 20m Check deployment logs</code> or <code>/remind 12:15 Call Ravi</code>", parse_mode="HTML")
+        return
+    user = await guard_access(message, "remind")
+    if user:
+        await _exec_feature(message, bot, user, "remind", arg)
+
+
+@router.message(Command("buildzip"))
+async def cmd_buildzip(message: Message, bot: Bot):
+    uid = message.from_user.id
+    user = await guard_access(message, "zip")
+    if not user:
+        return
+    if not (is_owner(uid) or user.get("is_vip") or user.get("plan") in ("pro", "max")):
+        await message.answer("Project ZIP Builder is available on Pro & Max plans. Use /plan to upgrade.")
+        return
+
+    arg = message.text.partition(" ")[2].strip()
+    if message.reply_to_message and message.reply_to_message.text:
+        arg = f"{arg}\n\nReference Details:\n{message.reply_to_message.text}".strip()
+    if not arg:
+        await message.answer("Usage: <code>/buildzip Telegram weather bot in Python</code> (or reply to forwarded bot messages)", parse_mode="HTML")
+        return
+
+    status = await message.answer("Architecting & packaging project ZIP...")
+    try:
+        zip_bytes, filename = await build_project_zip(arg, is_owner=is_owner(uid))
+        await charge_credits(bot, user, "zip", arg)
+        await message.answer_document(
+            BufferedInputFile(zip_bytes, filename=filename),
+            caption=f"<b>📦 {stylize('Project Ready')}</b>\nFile: <code>{filename}</code>",
+            parse_mode="HTML",
+        )
+        await status.delete()
+    except Exception as e:
+        await status.edit_text(f"ZIP build failed: {e}")
+
+
+# ===========================================================================
+# Hidden Owner-Only Admin Commands
+# ===========================================================================
+async def _build_owner_dashboard() -> tuple[str, InlineKeyboardMarkup]:
+    stats = await db.get_stats()
+    providers = ", ".join(Config.active_providers()) or "None"
+    free_lim = await db.get_free_limit()
+    text = (
+        f"<b>👑 {BRAND} {stylize('Owner Control Center')}</b>  <code>[1/5]</code>\n"
+        f"{DIV}\n"
+        f"• <b>Version:</b> v{Config.APP_VERSION}\n"
+        f"• <b>Users:</b> {stats['total']}  |  <b>Verified:</b> {stats['verified']}\n"
+        f"• <b>Paid:</b> {stats['paid']}  |  <b>VIPs:</b> {stats['vips']}  |  <b>Banned:</b> {stats['banned']}\n"
+        f"• <b>Free 7-Day Limit:</b> {free_lim} credits\n"
+        f"• <b>Active AI Providers:</b> {providers}\n"
+        f"{DIV}\n"
+        f"<i>Use buttons below or Prev/Next to navigate pages.</i>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=f"🩺 {stylize('Live Health')}", callback_data="owner_dash:diag"),
+                InlineKeyboardButton(text=f"👥 {stylize('Users List')}", callback_data="owner_dash:users:1"),
+            ],
+            [
+                InlineKeyboardButton(text=f"📢 {stylize('Broadcast & Media')}", callback_data="owner_dash:broadcast"),
+                InlineKeyboardButton(text=f"⚙️ {stylize('Commands')}", callback_data="owner_dash:cmds"),
+            ],
+            [
+                InlineKeyboardButton(text=f"⬅️ {stylize('Prev')}", callback_data="owner_dash:cmds"),
+                InlineKeyboardButton(text=f"🔄 {stylize('Refresh')}", callback_data="owner_dash:main"),
+                InlineKeyboardButton(text=f"{stylize('Next')} ➡️", callback_data="owner_dash:diag"),
+            ],
+            [
+                InlineKeyboardButton(text=f"❌ {stylize('Close')}", callback_data="owner_dash:close"),
+            ],
+        ]
+    )
+    return text, kb
+
+
+@router.message(Command("owner", "admin", "stats"))
+async def cmd_admin(message: Message):
+    if not is_owner(message.from_user.id):
+        return
+    text, kb = await _build_owner_dashboard()
+    await message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@router.message(Command("diag", "health"))
+async def cmd_diag(message: Message):
+    if not is_owner(message.from_user.id):
+        return
+    status = await message.answer(f"<b>🔍 {stylize('Running Live Diagnostics')}...</b>", parse_mode="HTML")
+    lines = await run_diagnostics()
+    await status.edit_text(
+        f"<b>🩺 {BRAND} {stylize('System Health')}</b>\n{DIV}\n" + "\n".join(lines),
+        parse_mode="HTML",
+    )
+
+@router.message(Command("addvip"))
+async def cmd_addvip(message: Message):
+    if not is_owner(message.from_user.id):
+        return
+    parts = message.text.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer("Usage: <code>/addvip 123456789</code>", parse_mode="HTML")
+        return
+    tid = int(parts[1])
+    await db.ensure_user(tid)
+    await db.update_user(tid, {"is_vip": True, "verified": True, "plan": "vip"})
+    await message.answer(f"User <code>{tid}</code> granted Unlimited VIP access.", parse_mode="HTML")
+
+
+@router.message(Command("removevip"))
+async def cmd_removevip(message: Message):
+    if not is_owner(message.from_user.id):
+        return
+    parts = message.text.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        return
+    tid = int(parts[1])
+    await db.update_user(tid, {"is_vip": False, "plan": "free"})
+    await message.answer(f"VIP access removed from <code>{tid}</code>.", parse_mode="HTML")
+
+
+@router.message(Command("addcredits"))
+async def cmd_addcredits(message: Message):
+    if not is_owner(message.from_user.id):
+        return
+    parts = message.text.split()
+    if len(parts) < 3 or not parts[1].isdigit():
+        return
+    tid, amt = int(parts[1]), int(parts[2])
+    await db.ensure_user(tid)
+    await db.inc_user(tid, {"credits": amt})
+    await message.answer(f"Added <b>{amt}</b> credits to <code>{tid}</code>.", parse_mode="HTML")
+
+
+@router.message(Command("setplan"))
+async def cmd_setplan(message: Message, bot: Bot):
+    if not is_owner(message.from_user.id):
+        return
+    parts = message.text.split()
+    if len(parts) < 3 or not parts[1].isdigit() or parts[2].lower() not in Config.PLANS:
+        await message.answer("Usage: <code>/setplan 123456789 pro</code>", parse_mode="HTML")
+        return
+    tid, plan_key = int(parts[1]), parts[2].lower()
+    await db.ensure_user(tid)
+    await _activate_plan(bot, tid, plan_key)
+    await message.answer(f"Activated <b>{plan_key.upper()}</b> for <code>{tid}</code>.", parse_mode="HTML")
+
+
+@router.message(Command("setlimit"))
+async def cmd_setlimit(message: Message):
+    if not is_owner(message.from_user.id):
+        return
+    parts = message.text.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        return
+    val = int(parts[1])
+    await db.set_setting("free_weekly_credits", val)
+    await message.answer(f"Default 7-day free credit limit updated to <b>{val}</b>.", parse_mode="HTML")
+
+
+@router.message(Command("ban"))
+async def cmd_ban(message: Message):
+    if not is_owner(message.from_user.id):
+        return
+    parts = message.text.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        return
+    await db.update_user(int(parts[1]), {"is_banned": True})
+    await message.answer(f"User <code>{parts[1]}</code> banned.", parse_mode="HTML")
+
+
+@router.message(Command("unban"))
+async def cmd_unban(message: Message):
+    if not is_owner(message.from_user.id):
+        return
+    parts = message.text.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        return
+    await db.update_user(int(parts[1]), {"is_banned": False})
+    await message.answer(f"User <code>{parts[1]}</code> unbanned.", parse_mode="HTML")
+
+
+@router.message(Command("setstartpic", "setlimitpic", "setupgradepic", "setverifypic"))
+async def cmd_set_media(message: Message):
+    if not is_owner(message.from_user.id):
+        return
+    cmd = message.text.split()[0].lstrip("/").lower()
+    key_map = {
+        "setstartpic": "start_pic",
+        "setlimitpic": "limit_pic",
+        "setupgradepic": "upgrade_pic",
+        "setverifypic": "verify_pic",
+    }
+    reply = message.reply_to_message
+    if not reply or not (reply.photo or reply.animation):
+        await message.answer("Reply to any Photo or GIF with this command to save it permanently.")
+        return
+    if reply.animation:
+        payload = {"type": "animation", "file_id": reply.animation.file_id}
+    else:
+        payload = {"type": "photo", "file_id": reply.photo[-1].file_id}
+    await db.set_setting(key_map[cmd], payload)
+    await message.answer(f"Saved custom media for <b>{key_map[cmd]}</b> in database.", parse_mode="HTML")
+
+
+@router.message(Command("broadcast"))
+async def cmd_broadcast(message: Message, bot: Bot):
+    if not is_owner(message.from_user.id):
+        return
+    if not message.reply_to_message:
+        await message.answer("Reply to any message with /broadcast to send it to all users.")
+        return
+    user_ids = await db.all_user_ids()
+    sent, failed = 0, 0
+    status = await message.answer(f"Broadcasting to {len(user_ids)} users...")
+    for uid in user_ids:
+        try:
+            await message.reply_to_message.copy_to(uid)
+            sent += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            failed += 1
+    await status.edit_text(f"Broadcast complete. Delivered: {sent} | Failed: {failed}")
+
+
+# ===========================================================================
+# Inline Callback Handlers
+# ===========================================================================
+@router.callback_query()
+async def on_callback(query: CallbackQuery, bot: Bot):
+    data = query.data or ""
+    uid = query.from_user.id
+
+    if data == "open_profile":
+        await query.answer()
+        await _send_profile(query.message, uid)
+    elif data == "open_plans":
+        await query.answer()
+        await _send_plans(query.message)
+    elif data == "open_refer":
+        await query.answer()
+        await _send_refer(query.message, uid)
+    elif data == "toggle_mode":
+        await query.answer()
+        await _toggle_mode(query.message, uid)
+    elif data == "start_verify":
+        await query.answer()
+        await _start_verify_flow(query.message, uid)
+
+    elif data.startswith("buy_upi:"):
+        plan_key = data.split(":", 1)[1]
+        plan = Config.PLANS.get(plan_key)
+        if not plan or not Config.UPI_ID:
+            await query.answer("UPI is not configured yet.", show_alert=True)
+            return
+        await query.answer()
+        qr_bytes = generate_upi_qr(plan["price_inr"], f"AZAI {plan['name']} UID {uid}")
+        AWAITING_UPI_PROOF[uid] = plan_key
+        await query.message.answer_photo(
+            BufferedInputFile(qr_bytes, filename="azai_upi_qr.png"),
+            caption=(
+                f"<b>💳 {stylize(plan['name'])} — ₹{plan['price_inr']}</b>\n"
+                f"{DIV}\n"
+                f"1. Scan the QR code or pay to UPI ID: <code>{Config.UPI_ID}</code>\n"
+                f"2. Send your <b>payment screenshot or UTR/Transaction ID</b> right here.\n\n"
+                f"<i>Once verified by the owner, your plan activates immediately.</i>"
+            ),
+            parse_mode="HTML",
+        )
+
+    elif data.startswith("buy_stars:"):
+        plan_key = data.split(":", 1)[1]
+        plan = Config.PLANS.get(plan_key)
+        if not plan or not Config.ENABLE_STARS:
+            await query.answer("Telegram Stars payment is disabled.", show_alert=True)
+            return
+        await query.answer()
+        await bot.send_invoice(
+            chat_id=uid,
+            title=f"{Config.APP_NAME} {plan['name']}",
+            description=f"{plan['credits']:,} credits for {plan['days']} days",
+            payload=f"stars_{plan_key}",
+            currency="XTR",
+            prices=[LabeledPrice(label=plan["name"], amount=plan["stars"])],
+        )
+
+    elif data.startswith("upi_approve:"):
+        if not is_owner(uid):
+            await query.answer("Owner only.", show_alert=True)
+            return
+        _, target_uid_s, plan_key = data.split(":")
+        target_uid = int(target_uid_s)
+        await _activate_plan(bot, target_uid, plan_key)
+        await query.answer("Approved!")
+        if query.message.photo:
+            await query.message.edit_caption(
+                caption=(query.message.caption or "") + f"\n\n<b>✅ APPROVED ({plan_key.upper()})</b>",
+                parse_mode="HTML",
+            )
+        else:
+            await query.message.edit_text(
+                (query.message.text or "") + f"\n\n<b>✅ APPROVED ({plan_key.upper()})</b>",
+                parse_mode="HTML",
+            )
+        await send_log(bot, f"<b>#UPI_APPROVED</b> | User <code>{target_uid}</code> -> <b>{plan_key.upper()}</b>")
+
+    elif data.startswith("upi_reject:"):
+        if not is_owner(uid):
+            await query.answer("Owner only.", show_alert=True)
+            return
+        target_uid = int(data.split(":")[1])
+        await query.answer("Rejected.")
+        try:
+            await bot.send_message(
+                target_uid,
+                "Your UPI payment verification was rejected. Please contact support or send a valid UTR/screenshot.",
+            )
+        except Exception:
+            pass
+        if query.message.photo:
+            await query.message.edit_caption(
+                caption=(query.message.caption or "") + "\n\n<b>❌ REJECTED</b>",
+                parse_mode="HTML",
+            )
+        else:
+            await query.message.edit_text(
+                (query.message.text or "") + "\n\n<b>❌ REJECTED</b>",
+                parse_mode="HTML",
+            )
+
+    elif data == "confirm_action:yes":
+        pending = PENDING_CONFIRM.pop(uid, None)
+        await query.answer()
+        if not pending:
+            await query.message.edit_text("Action expired.")
+            return
+        await query.message.delete()
+        user = await db.get_user(uid)
+        if user:
+            await _exec_feature(pending["message"], bot, user, pending["feature"], pending["arg"])
+
+    elif data == "claim_daily":
+        user = await db.get_user(uid)
+        if not user or not (is_owner(uid) or user.get("is_vip") or user.get("verified")):
+            await query.answer("Verify your email first with /verify.", show_alert=True)
+            return
+        if is_owner(uid) or user.get("is_vip"):
+            await query.answer("You already have Unlimited access!", show_alert=True)
+            return
+        ok, info = await db.claim_daily_bonus(uid, Config.DAILY_BONUS_CREDITS)
+        if ok:
+            await query.answer(f"+{Config.DAILY_BONUS_CREDITS} daily credits added!", show_alert=True)
+        else:
+            await query.answer(f"Already claimed! Next bonus in {info}.", show_alert=True)
+
+    elif data == "close_msg":
+        await query.answer()
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        return
+
+    elif data.startswith("owner_dash:"):
+        if not is_owner(uid):
+            await query.answer("Owner only.", show_alert=True)
+            return
+        parts = data.split(":")
+        section = parts[1]
+
+        def _nav_kb(prev_cb: str, next_cb: str, extra_row: list[InlineKeyboardButton] | None = None) -> InlineKeyboardMarkup:
+            rows = []
+            if extra_row:
+                rows.append(extra_row)
+            rows.append([
+                InlineKeyboardButton(text=f"⬅️ {stylize('Prev')}", callback_data=prev_cb),
+                InlineKeyboardButton(text=f"🏠 {stylize('Home')}", callback_data="owner_dash:main"),
+                InlineKeyboardButton(text=f"{stylize('Next')} ➡️", callback_data=next_cb),
+            ])
+            rows.append([InlineKeyboardButton(text=f"❌ {stylize('Close')}", callback_data="owner_dash:close")])
+            return InlineKeyboardMarkup(inline_keyboard=rows)
+
+        try:
+            if section == "close":
+                await query.answer()
+                await query.message.delete()
+                return
+
+            elif section == "main":
+                await query.answer("Dashboard")
+                text, kb = await _build_owner_dashboard()
+                await query.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+                return
+
+            elif section == "diag":
+                await query.answer("Running live check...")
+                await query.message.edit_text(
+                    f"<b>🔍 {stylize('Running Live Diagnostics')}...</b>", parse_mode="HTML"
+                )
+                lines = await run_diagnostics()
+                kb = _nav_kb(
+                    "owner_dash:main",
+                    "owner_dash:users:1",
+                    extra_row=[InlineKeyboardButton(text=f"🔄 {stylize('Re-Test APIs')}", callback_data="owner_dash:diag")],
+                )
+                await query.message.edit_text(
+                    f"<b>🩺 {BRAND} {stylize('Live System Health')}</b>  <code>[2/5]</code>\n"
+                    f"{DIV}\n" + "\n".join(lines),
+                    parse_mode="HTML",
+                    reply_markup=kb,
+                )
+                return
+
+            elif section == "users":
+                await query.answer()
+                page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1
+                per_page = 6
+                users, total = await db.get_users_page(page=page, per_page=per_page)
+                total_pages = max(1, (total + per_page - 1) // per_page)
+                page = min(page, total_pages)
+
+                rows_txt = []
+                for u in users:
+                    tag = "👑" if u.get("is_vip") else ("✅" if u.get("verified") else "🆕")
+                    if u.get("is_banned"):
+                        tag = "🚫"
+                    raw_name = (u.get("full_name") or "User")[:18]
+                    safe_name = esc(raw_name)
+                    uid_val = u.get("user_id", 0)
+                    plan_val = str(u.get("plan", "free")).upper()
+                    cr_val = u.get("credits", 0)
+                    rows_txt.append(f"{tag} <b>{safe_name}</b> | <code>{uid_val}</code> | {plan_val} | {cr_val} cr")
+
+                body = "\n".join(rows_txt) if rows_txt else "No users registered yet."
+                pager = []
+                if page > 1:
+                    pager.append(InlineKeyboardButton(text=f"◀️ {stylize('Page')} {page - 1}", callback_data=f"owner_dash:users:{page - 1}"))
+                pager.append(InlineKeyboardButton(text=f"📄 {page}/{total_pages}", callback_data=f"owner_dash:users:{page}"))
+                if page < total_pages:
+                    pager.append(InlineKeyboardButton(text=f"{stylize('Page')} {page + 1} ▶️", callback_data=f"owner_dash:users:{page + 1}"))
+
+                kb = _nav_kb("owner_dash:diag", "owner_dash:broadcast", extra_row=pager)
+                await query.message.edit_text(
+                    f"<b>👥 {stylize('Users Directory')} ({total})</b>  <code>[3/5]</code>\n"
+                    f"{DIV}\n{body}",
+                    parse_mode="HTML",
+                    reply_markup=kb,
+                )
+                return
+
+            elif section in ("broadcast", "media"):
+                await query.answer()
+                stats = await db.get_stats()
+                keys = [
+                    ("Start Banner", "start_pic", "/setstartpic"),
+                    ("Limit Banner", "limit_pic", "/setlimitpic"),
+                    ("Upgrade Banner", "upgrade_pic", "/setupgradepic"),
+                    ("Verify Banner", "verify_pic", "/setverifypic"),
+                ]
+                media_lines = []
+                for label, k, cmd in keys:
+                    val = await db.get_setting(k)
+                    st = "✅ Set" if (isinstance(val, dict) and val.get("file_id")) else "⚪ Default"
+                    media_lines.append(f"• <b>{label}:</b> {st} (<code>{cmd}</code>)")
+                kb = _nav_kb("owner_dash:users:1", "owner_dash:cmds")
+                await query.message.edit_text(
+                    f"<b>📢 {stylize('Broadcast & Media')}</b>  <code>[4/5]</code>\n"
+                    f"{DIV}\n"
+                    f"• <b>Active Audience:</b> {stats['total'] - stats['banned']} users\n"
+                    f"• <b>Broadcast:</b> Reply to any text/photo/video with <code>/broadcast</code>\n\n"
+                    f"<b>🖼️ {stylize('Custom Banners')}</b> (reply to photo/GIF):\n"
+                    + "\n".join(media_lines),
+                    parse_mode="HTML",
+                    reply_markup=kb,
+                )
+                return
+
+            elif section == "cmds":
+                await query.answer()
+                kb = _nav_kb("owner_dash:broadcast", "owner_dash:main")
+                await query.message.edit_text(
+                    f"<b>⚙️ {stylize('All Owner Commands')}</b>  <code>[5/5]</code>\n"
+                    f"{DIV}\n"
+                    f"• <code>/owner</code> — Open this dashboard\n"
+                    f"• <code>/diag</code> — Live API &amp; DB health check\n"
+                    f"• <code>/addvip &lt;id&gt;</code> | <code>/removevip &lt;id&gt;</code>\n"
+                    f"• <code>/addcredits &lt;id&gt; &lt;amt&gt;</code>\n"
+                    f"• <code>/setplan &lt;id&gt; &lt;mini|pro|max&gt;</code>\n"
+                    f"• <code>/setlimit &lt;amt&gt;</code> — Change 7-day free quota\n"
+                    f"• <code>/ban &lt;id&gt;</code> | <code>/unban &lt;id&gt;</code>\n"
+                    f"• <code>/broadcast</code> — Reply to any msg to broadcast\n"
+                    f"• <code>/buildzip &lt;idea&gt;</code> — Generate project ZIP",
+                    parse_mode="HTML",
+                    reply_markup=kb,
+                )
+                return
+        except Exception as e:
+            await send_log(bot, f"<b>#DASH_ERROR</b> | <code>{_safe_err(e)}</code>")
+            try:
+                await query.answer("Updated.", show_alert=False)
+            except Exception:
+                pass
+            return
+
+    elif data == "confirm_action:no":
+        PENDING_CONFIRM.pop(uid, None)
+        await query.answer("Cancelled.")
+        await query.message.edit_text("Action cancelled.")
+
+
+# ===========================================================================
+# Voice, Photo (Vision / UPI Proof), and Natural Smart Chat Handlers
+# ===========================================================================
+@router.message(F.voice)
+async def on_voice(message: Message, bot: Bot):
+    user = await guard_access(message, "voice")
+    if not user:
+        return
+    status = await message.answer("Listening...")
+    try:
+        file = await bot.get_file(message.voice.file_id)
+        buf = await bot.download_file(file.file_path)
+        transcript = await transcribe_voice(buf.read())
+        if not transcript:
+            await status.edit_text("Could not hear clearly. Please try again.")
+            return
+        history = await db.get_history(user["user_id"])
+        history.append({"role": "user", "content": transcript})
+        reply, _ = await generate_reply(history, is_owner=is_owner(user["user_id"]))
+        await db.append_history(user["user_id"], "user", transcript)
+        await db.append_history(user["user_id"], "assistant", reply)
+        await charge_credits(bot, user, "voice", transcript)
+        await status.edit_text(f"<i>Heard: {esc(transcript)}</i>", parse_mode="HTML")
+        await send_long_text(message, reply)
+    except AIUnavailableError as e:
+        await send_log(bot, f"<b>#VOICE_ERROR</b> | User <code>{user['user_id']}</code>\n<code>{e.debug_msg}</code>")
+        await status.edit_text(e.user_msg)
+    except Exception as e:
+        await send_log(bot, f"<b>#VOICE_ERROR</b> | User <code>{user['user_id']}</code>\n<code>{_safe_err(e)}</code>")
+        await status.edit_text("Could not process your voice note right now. Please try again.")
+
+
+@router.message(F.photo)
+async def on_photo(message: Message, bot: Bot):
+    uid = message.from_user.id
+
+    if uid in AWAITING_UPI_PROOF and message.chat.type == "private":
+        plan_key = AWAITING_UPI_PROOF.pop(uid)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text=f"✅ {stylize('Mini')}", callback_data=f"upi_approve:{uid}:mini"),
+                    InlineKeyboardButton(text=f"✅ {stylize('Pro')}", callback_data=f"upi_approve:{uid}:pro"),
+                    InlineKeyboardButton(text=f"✅ {stylize('Max')}", callback_data=f"upi_approve:{uid}:max"),
+                ],
+                [InlineKeyboardButton(text=f"❌ {stylize('Reject')}", callback_data=f"upi_reject:{uid}")],
+            ]
+        )
+        if Config.OWNER_ID:
+            await bot.send_photo(
+                Config.OWNER_ID,
+                message.photo[-1].file_id,
+                caption=(
+                    f"<b>💳 {stylize('New UPI Payment Proof')}</b>\n"
+                    f"User: {message.from_user.full_name} (@{message.from_user.username or 'none'})\n"
+                    f"User ID: <code>{uid}</code>\n"
+                    f"Requested Plan: <b>{plan_key.upper()}</b>\n"
+                    f"Note: {message.caption or 'None'}"
+                ),
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+        await message.answer("Payment proof submitted! You will be notified as soon as the owner approves it.")
+        return
+
+    user = await guard_access(message, "vision")
+    if not user:
+        return
+    prompt = message.caption or "Analyze this image clearly and helpfully."
+    status = await message.answer("Analyzing image...")
+    try:
+        file = await bot.get_file(message.photo[-1].file_id)
+        buf = await bot.download_file(file.file_path)
+        reply, _ = await generate_reply(
+            [{"role": "user", "content": prompt}],
+            is_owner=is_owner(uid),
+            image_bytes=buf.read(),
+        )
+        await charge_credits(bot, user, "vision", prompt)
+        await edit_or_send_long(status, reply)
+    except AIUnavailableError as e:
+        await send_log(bot, f"<b>#VISION_ERROR</b> | User <code>{uid}</code>\n<code>{e.debug_msg}</code>")
+        await status.edit_text(e.user_msg)
+    except Exception as e:
+        await send_log(bot, f"<b>#VISION_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+        await status.edit_text("Could not analyze this image right now. Please try again.")
+
+
+
+@router.message(F.document)
+async def on_document(message: Message, bot: Bot):
+    uid = message.from_user.id
+    user = await guard_access(message, "doc")
+    if not user:
+        return
+    doc = message.document
+    if doc.file_size and doc.file_size > 10 * 1024 * 1024:
+        await message.answer("File is too large (max 10 MB).")
+        return
+    await bot.send_chat_action(message.chat.id, "typing")
+    status = await message.answer("Reading document...")
+    try:
+        file = await bot.get_file(doc.file_id)
+        buf = await bot.download_file(file.file_path)
+        extracted = extract_document_text(buf.read(), doc.file_name or "file.txt")
+        user_q = message.caption or "Summarize this file clearly with key points and actionable insights."
+        prompt = f"Uploaded File ({doc.file_name}):\n{extracted}\n\nUser Request: {user_q}"
+        reply, _ = await generate_reply([{"role": "user", "content": prompt}], is_owner=is_owner(uid))
+        await charge_credits(bot, user, "doc", doc.file_name or "document")
+        await edit_or_send_long(status, reply)
+    except AIUnavailableError as e:
+        await send_log(bot, f"<b>#DOC_ERROR</b> | User <code>{uid}</code>\n<code>{e.debug_msg}</code>")
+        await status.edit_text(e.user_msg)
+    except Exception as e:
+        await send_log(bot, f"<b>#DOC_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+        msg = str(e) if isinstance(e, RuntimeError) and "http" not in str(e).lower() else "Could not analyze this file right now."
+        await status.edit_text(msg)
+
+@router.message(F.text & ~F.text.startswith("/"))
+async def on_text(message: Message, bot: Bot):
+    uid = message.from_user.id
+    text = message.text.strip()
+
+    if uid in AWAITING_UPI_PROOF and message.chat.type == "private":
+        plan_key = AWAITING_UPI_PROOF.pop(uid)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text=f"✅ {stylize('Mini')}", callback_data=f"upi_approve:{uid}:mini"),
+                    InlineKeyboardButton(text=f"✅ {stylize('Pro')}", callback_data=f"upi_approve:{uid}:pro"),
+                    InlineKeyboardButton(text=f"✅ {stylize('Max')}", callback_data=f"upi_approve:{uid}:max"),
+                ],
+                [InlineKeyboardButton(text=f"❌ {stylize('Reject')}", callback_data=f"upi_reject:{uid}")],
+            ]
+        )
+        if Config.OWNER_ID:
+            await bot.send_message(
+                Config.OWNER_ID,
+                (
+                    f"<b>💳 {stylize('New UPI UTR Submission')}</b>\n"
+                    f"User: {message.from_user.full_name} (@{message.from_user.username or 'none'})\n"
+                    f"User ID: <code>{uid}</code>\n"
+                    f"Requested Plan: <b>{plan_key.upper()}</b>\n"
+                    f"UTR / Note: <code>{text}</code>"
+                ),
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+        await message.answer("UTR submitted! You will be notified once approved by the owner.")
+        return
+
+    if uid in AWAITING_EMAIL and message.chat.type == "private":
+        valid, norm_or_err = is_valid_email(text)
+        if not valid:
+            await message.answer(norm_or_err)
+            return
+        if await db.is_email_taken(norm_or_err, uid):
+            await message.answer(
+                "This email is already linked to another Telegram account. "
+                "Free tier is limited to one account per email."
+            )
+            await send_log(bot, f"<b>#FRAUD_ALERT</b> | Duplicate email attempt by <code>{uid}</code>")
+            return
+        otp = generate_otp()
+        try:
+            await send_otp_email(text, otp)
+        except Exception as e:
+            await send_log(bot, f"<b>#SMTP_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+            await message.answer("Could not send OTP email right now. Please try again in a minute.")
+            return
+        token = await db.create_otp_session(uid, text, otp)
+        AWAITING_EMAIL.discard(uid)
+        AWAITING_OTP.add(uid)
+
+        if Config.REQUIRE_FINGERPRINT and Config.BASE_URL:
+            verify_url = f"{Config.BASE_URL}/verify/{token}"
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text=f"🔐 {stylize('Step 1: 1-Tap Device Verify')}", url=verify_url)]]
+            )
+            await message.answer(
+                f"<b>📩 {stylize('OTP Sent')}</b>\n"
+                f"{DIV}\n"
+                f"1. Tap the button below to complete quick device verification.\n"
+                f"2. Then enter the <b>6-digit OTP</b> sent to your inbox.",
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+        else:
+            await message.answer(
+                f"<b>📩 {stylize('OTP Sent')}</b>\n{DIV}\nPlease enter the <b>6-digit OTP</b> sent to your email inbox.",
+                parse_mode="HTML",
+            )
+        return
+
+    if uid in AWAITING_OTP and message.chat.type == "private":
+        session = await db.get_otp_by_user(uid)
+        if not session:
+            AWAITING_OTP.discard(uid)
+            await message.answer("Verification session expired. Run /verify to try again.")
+            return
+        exp = session.get("expires_at")
+        if exp:
+            exp_dt = datetime.fromisoformat(exp)
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if utcnow() > exp_dt:
+                await db.delete_otp(uid)
+                AWAITING_OTP.discard(uid)
+                await message.answer("OTP expired (15 min limit). Please run /verify again.")
+                return
+        if Config.REQUIRE_FINGERPRINT and Config.BASE_URL and not session.get("device_verified"):
+            verify_url = f"{Config.BASE_URL}/verify/{session['token']}"
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text=f"🔐 {stylize('Complete 1-Tap Device Verify')}", url=verify_url)]]
+            )
+            await message.answer(
+                "Please tap the Device Verify button first, then send your 6-digit OTP.",
+                reply_markup=kb,
+            )
+            return
+        if text != session["otp"]:
+            await message.answer("Incorrect OTP. Please check your inbox (and Spam folder) and try again.")
+            return
+
+        await db.update_user(
+            uid,
+            {
+                "verified": True,
+                "email": session["email"],
+                "email_norm": session["email_norm"],
+            },
+        )
+        await db.delete_otp(uid)
+        AWAITING_OTP.discard(uid)
+
+        user = await db.get_user(uid)
+        if user and user.get("referred_by") and not user.get("referral_rewarded"):
+            ref_id = user["referred_by"]
+            await db.inc_user(ref_id, {"credits": Config.REFERRAL_BONUS_REFERRER, "referrals_count": 1})
+            await db.inc_user(uid, {"credits": Config.REFERRAL_BONUS_FRIEND})
+            await db.update_user(uid, {"referral_rewarded": True})
+            try:
+                await bot.send_message(
+                    ref_id,
+                    f"<b>🎁 {stylize('New Verified Referral')}!</b>\nYou earned <b>+{Config.REFERRAL_BONUS_REFERRER} credits</b>.",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+        await message.answer(
+            f"<b>✅ {stylize('Verification Complete')}</b>\n{DIV}\nYour 7-day free quota is now unlocked. Ask {Config.APP_NAME} anything!",
+            parse_mode="HTML",
+        )
+        await send_log(bot, f"<b>#VERIFIED</b> | User <code>{uid}</code> verified ({session['email']})")
+        return
+
+    intent_data = await detect_natural_intent(text)
+    feature = intent_data["intent"]
+    arg = intent_data["arg"]
+
+    user = await guard_access(message, feature)
+    if not user:
+        return
+
+    if feature != "chat":
+        if user.get("action_mode", "auto") == "ask" and not (is_owner(uid) or user.get("is_vip")):
+            cost = Config.CREDIT_COSTS.get(feature, 15)
+            PENDING_CONFIRM[uid] = {"feature": feature, "arg": arg, "message": message}
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text=f"✅ {stylize('Confirm')} ({cost} cr)", callback_data="confirm_action:yes"),
+                        InlineKeyboardButton(text=f"❌ {stylize('Cancel')}", callback_data="confirm_action:no"),
+                    ]
+                ]
+            )
+            await message.answer(
+                f"<b>⚙️ {stylize('Action Confirmation')}</b>\nDetected task: <b>{feature.upper()}</b> ({cost} credits). Proceed?",
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+            return
+        await _exec_feature(message, bot, user, feature, arg)
+        return
+
+    await bot.send_chat_action(message.chat.id, "typing")
+    try:
+        history = await db.get_history(uid)
+        history.append({"role": "user", "content": text})
+        reply, _ = await generate_reply(history, is_owner=is_owner(uid))
+        await db.append_history(uid, "user", text)
+        await db.append_history(uid, "assistant", reply)
+        await charge_credits(bot, user, "chat", text)
+        await send_long_text(message, reply)
+    except AIUnavailableError as e:
+        await send_log(bot, f"<b>#AI_ERROR</b> | User <code>{uid}</code>\n<code>{e.debug_msg}</code>")
+        await message.answer(e.user_msg)
+    except Exception as e:
+        await send_log(bot, f"<b>#AI_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+        await message.answer("AI servers are currently busy. Please try again in a moment.")
