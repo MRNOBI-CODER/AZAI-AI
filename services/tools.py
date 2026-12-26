@@ -1,0 +1,698 @@
+import asyncio
+import html
+import io
+import json
+import random
+import re
+import urllib.parse
+import zipfile
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+import httpx
+from duckduckgo_search import DDGS
+from youtube_transcript_api import YouTubeTranscriptApi
+
+from config import Config
+from services.ai_router import generate_reply, _safe_err
+
+LOCAL_TZ = timezone(timedelta(minutes=Config.TZ_OFFSET_MINUTES))
+
+
+# ---------------- Prompt Enhancer (Hinglish/Short -> Crisp English Visual Prompt) ----------------
+async def _enhance_visual_prompt(raw_prompt: str, mode: str = "image") -> str:
+    """Translates Hinglish/short user prompts into detailed English prompts for accurate visuals."""
+    raw = raw_prompt.strip()
+    try:
+        sys_msg = (
+            f"Rewrite the user's {mode} request (which may be in Hinglish, Hindi, or short English) "
+            f"into ONE clean, vivid, photorealistic English {mode} generation prompt (max 35 words). "
+            "Translate Indian food/cultural terms accurately (e.g., 'allu with sabji' -> 'authentic Indian spicy potato curry aloo sabzi served hot in a traditional bowl'). "
+            "Return ONLY the final English prompt with no quotes or extra commentary."
+        )
+        enhanced, _ = await generate_reply(
+            [{"role": "user", "content": f"{sys_msg}\n\nRequest: {raw}"}],
+            is_owner=False,
+        )
+        cleaned = enhanced.strip().strip('"').strip("'")
+        if 4 <= len(cleaned) <= 320:
+            return cleaned
+    except Exception:
+        pass
+    return raw
+
+
+# ---------------- 1. HD AI Image Generation (Zero-Watermark Multi-Tier) ----------------
+def _strip_bottom_watermark(img_bytes: bytes, crop_px: int = 96) -> bytes:
+    """Crops the bottom watermark strip cleanly so Pollinations fallback has ZERO logo."""
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        w, h = im.size
+        if h > crop_px + 256:
+            im = im.crop((0, 0, w, h - crop_px))
+            out = io.BytesIO()
+            im.save(out, format="JPEG", quality=94)
+            return out.getvalue()
+    except Exception:
+        pass
+    return img_bytes
+
+
+async def generate_image(prompt: str) -> bytes:
+    """Generates a clean HD image without watermarks across Cloudflare, HF FLUX, and Pollinations."""
+    clean_prompt = await _enhance_visual_prompt(prompt, mode="image")
+    browser_headers = {"User-Agent": "Mozilla/5.0 (compatible; AZAI/2.1)"}
+
+    async with httpx.AsyncClient(timeout=75, follow_redirects=True) as client:
+        # Tier 1: Cloudflare Workers AI (Free 10k neurons/day FLUX.1-schnell, zero watermark)
+        if Config.CLOUDFLARE_ACCOUNT_ID and Config.CLOUDFLARE_API_TOKEN:
+            cf_url = (
+                f"https://api.cloudflare.com/client/v4/accounts/"
+                f"{Config.CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+            )
+            try:
+                r = await client.post(
+                    cf_url,
+                    headers={"Authorization": f"Bearer {Config.CLOUDFLARE_API_TOKEN}"},
+                    json={"prompt": clean_prompt, "num_steps": 6},
+                )
+                if r.status_code == 200:
+                    ct = r.headers.get("content-type", "")
+                    if ct.startswith("image") and len(r.content) > 3000:
+                        return r.content
+                    data = r.json()
+                    b64_img = (data.get("result") or {}).get("image")
+                    if b64_img:
+                        import base64
+                        return base64.b64decode(b64_img)
+            except Exception:
+                pass
+
+        # Tier 2: Hugging Face Router (FLUX.1-schnell -> SDXL)
+        if Config.HF_API_KEY:
+            for hf_model in (
+                "black-forest-labs/FLUX.1-schnell",
+                "stabilityai/stable-diffusion-xl-base-1.0",
+            ):
+                hf_url = f"https://router.huggingface.co/hf-inference/models/{hf_model}"
+                try:
+                    r = await client.post(
+                        hf_url,
+                        headers={"Authorization": f"Bearer {Config.HF_API_KEY}"},
+                        json={"inputs": clean_prompt},
+                    )
+                    if r.status_code == 200 and len(r.content) > 3000:
+                        return r.content
+                except Exception:
+                    pass
+
+        # Tier 3: Pollinations Flux HD (1024x1120 -> auto-cropped to clean 1024x1024, ZERO watermark)
+        encoded = urllib.parse.quote(clean_prompt + ", ultra detailed, 8k sharp photography")
+        seed = random.randint(1, 999999)
+        for poll_url in (
+            f"https://image.pollinations.ai/prompt/{encoded}?model=flux&width=1024&height=1120&enhance=true&nologo=true&seed={seed}",
+            f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1120&nologo=true&seed={seed}",
+        ):
+            try:
+                r = await client.get(poll_url, headers=browser_headers)
+                if r.status_code == 200 and r.headers.get("content-type", "").startswith("image") and len(r.content) > 2000:
+                    return _strip_bottom_watermark(r.content, crop_px=96)
+            except Exception:
+                pass
+
+    raise RuntimeError("Image servers are temporarily busy. Please try again in a moment.")
+
+
+# ---------------- 2. AI Video Generation (fal.ai / HF InferenceClient) ----------------
+def _hf_video_sync(clean_prompt: str) -> bytes:
+    from huggingface_hub import InferenceClient
+
+    client = InferenceClient(provider="auto", api_key=Config.HF_API_KEY)
+    last_err = None
+    for model in ("Wan-AI/Wan2.2-TI2V-5B", "Wan-AI/Wan2.1-T2V-14B"):
+        try:
+            video_bytes = client.text_to_video(clean_prompt, model=model)
+            if video_bytes and len(video_bytes) > 5000:
+                return video_bytes
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(_safe_err(last_err) if last_err else "HF video unavailable")
+
+
+async def _fal_video_async(clean_prompt: str) -> bytes:
+    headers = {
+        "Authorization": f"Key {Config.FAL_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
+        r = await client.post(
+            "https://fal.run/fal-ai/ltx-video",
+            headers=headers,
+            json={"prompt": clean_prompt},
+        )
+        r.raise_for_status()
+        data = r.json()
+        vid_url = (data.get("video") or {}).get("url")
+        if not vid_url:
+            raise RuntimeError("No video URL returned.")
+        vr = await client.get(vid_url)
+        vr.raise_for_status()
+        return vr.content
+
+
+async def _replicate_video_async(clean_prompt: str) -> bytes:
+    headers = {
+        "Authorization": f"Bearer {Config.REPLICATE_API_TOKEN}",
+        "Content-Type": "application/json",
+        "Prefer": "wait=60",
+    }
+    async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
+        r = await client.post(
+            "https://api.replicate.com/v1/models/wan-video/wan-2.2-t2v-fast/predictions",
+            headers=headers,
+            json={"input": {"prompt": clean_prompt}},
+        )
+        r.raise_for_status()
+        data = r.json()
+        out = data.get("output")
+        vid_url = out[0] if isinstance(out, list) and out else (out if isinstance(out, str) else None)
+        if not vid_url:
+            raise RuntimeError("No video URL returned.")
+        vr = await client.get(vid_url)
+        vr.raise_for_status()
+        return vr.content
+
+
+async def generate_video(prompt: str) -> bytes:
+    """Generates a short AI video via fal.ai, Replicate, or Hugging Face InferenceClient."""
+    clean_prompt = await _enhance_visual_prompt(prompt, mode="video")
+
+    if Config.FAL_API_KEY:
+        try:
+            return await _fal_video_async(clean_prompt)
+        except Exception:
+            pass
+
+    if Config.REPLICATE_API_TOKEN:
+        try:
+            return await _replicate_video_async(clean_prompt)
+        except Exception:
+            pass
+
+    if Config.HF_API_KEY:
+        try:
+            return await asyncio.to_thread(_hf_video_sync, clean_prompt)
+        except Exception as e:
+            err = _safe_err(e)
+            if "402" in err or "credit" in err.lower() or "quota" in err.lower():
+                raise RuntimeError("AI Video monthly quota reached. Please try again later.")
+            if "401" in err or "403" in err:
+                raise RuntimeError("AI Video provider token needs Inference Providers permission.")
+
+    raise RuntimeError(
+        "AI Video generator is currently busy or not activated. Your credits were not deducted."
+    )
+
+
+# ---------------- 3. Live Web Search + Pre-Filled Booking Deep Links ----------------
+def _ddgs_search_sync(query: str) -> list[str]:
+    results = []
+    with DDGS() as ddgs:
+        for item in ddgs.text(query, max_results=5):
+            results.append(
+                f"- {item.get('title', '')}: {item.get('body', '')} ({item.get('href', '')})"
+            )
+    return results
+
+
+async def web_search_and_links(query: str, is_owner: bool = False) -> tuple[str, list[tuple[str, str]]]:
+    """Runs DuckDuckGo search, summarizes with AI, and builds 1-tap booking deep links."""
+    results = []
+    try:
+        results = await asyncio.to_thread(_ddgs_search_sync, query)
+    except Exception:
+        pass
+
+    context = "\n".join(results) if results else "No live snippets returned."
+    prompt = (
+        f"User Query: {query}\n\nWeb Results:\n{context}\n\n"
+        "Give a sharp, helpful summary with exact options, prices, or steps found."
+    )
+    reply, _ = await generate_reply([{"role": "user", "content": prompt}], is_owner=is_owner)
+
+    buttons: list[tuple[str, str]] = []
+    ql = query.lower()
+    q_enc = urllib.parse.quote(query)
+    if any(k in ql for k in ("flight", "fly", "airport", "ticket", "skyscanner")):
+        buttons.append(("✈️ Google Flights", f"https://www.google.com/travel/flights?q={q_enc}"))
+        buttons.append(("🛫 Skyscanner", f"https://www.skyscanner.co.in/transport/flights/?q={q_enc}"))
+    if any(k in ql for k in ("uber", "cab", "taxi", "ride")):
+        buttons.append(("🚕 Open Uber Ride", "https://m.uber.com/looking"))
+    if any(k in ql for k in ("buy", "order", "amazon", "flipkart", "price", "shop")):
+        buttons.append(("🛒 Amazon India", f"https://www.amazon.in/s?k={q_enc}"))
+        buttons.append(("🛍️ Flipkart", f"https://www.flipkart.com/search?q={q_enc}"))
+    if any(k in ql for k in ("food", "pizza", "biryani", "zomato", "swiggy")):
+        buttons.append(("🍔 Zomato Search", f"https://www.zomato.com/search?q={q_enc}"))
+
+    return reply, buttons
+
+
+# ---------------- 4. YouTube Summarizer (v1.2+ API + Metadata Fallback) ----------------
+def _extract_yt_id(url: str) -> Optional[str]:
+    m = re.search(r"(?:v=|/shorts/|youtu\.be/|/embed/)([A-Za-z0-9_-]{11})", url)
+    return m.group(1) if m else None
+
+
+def _fetch_yt_transcript_sync(vid: str) -> str:
+    api = YouTubeTranscriptApi()
+    if hasattr(api, "fetch"):
+        fetched = api.fetch(vid, languages=["en", "hi", "en-IN"])
+        return " ".join(getattr(chunk, "text", "") for chunk in fetched)[:12000]
+    transcript_list = YouTubeTranscriptApi.get_transcript(vid, languages=["en", "hi", "en-IN"])
+    return " ".join(chunk.get("text", "") for chunk in transcript_list)[:12000]
+
+
+async def _fetch_yt_metadata_fallback(vid: str) -> str:
+    """Fallback when captions are disabled (common on Shorts)."""
+    watch_url = f"https://www.youtube.com/watch?v={vid}"
+    title, author, desc = "", "", ""
+    async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+        try:
+            o = await client.get(
+                f"https://www.youtube.com/oembed?url={urllib.parse.quote(watch_url)}&format=json"
+            )
+            if o.status_code == 200:
+                od = o.json()
+                title = od.get("title", "")
+                author = od.get("author_name", "")
+        except Exception:
+            pass
+        try:
+            p = await client.get(watch_url, headers={"Accept-Language": "en-US,en;q=0.9"})
+            if p.status_code == 200:
+                dm = re.search(r'<meta\s+name="description"\s+content="([^"]*)"', p.text)
+                if dm:
+                    desc = html.unescape(dm.group(1))
+        except Exception:
+            pass
+    if not (title or desc):
+        raise RuntimeError("Could not read this YouTube video. Make sure it is public.")
+    return f"Title: {title}\nChannel: {author}\nDescription: {desc}\n(Note: Captions were disabled on this video.)"
+
+
+async def analyze_youtube(url: str, is_owner: bool = False) -> str:
+    vid = _extract_yt_id(url)
+    if not vid:
+        raise RuntimeError("Invalid YouTube URL. Please send a valid YouTube or Shorts link.")
+    try:
+        content = await asyncio.to_thread(_fetch_yt_transcript_sync, vid)
+        if not content.strip():
+            raise ValueError("Empty transcript")
+    except Exception:
+        content = await _fetch_yt_metadata_fallback(vid)
+
+    prompt = (
+        f"YouTube Video Content:\n{content}\n\n"
+        "Provide:\n1. Concise Summary (3-5 bullets)\n"
+        "2. Key Takeaways\n"
+        "3. Viral Title Ideas & SEO Tags"
+    )
+    reply, _ = await generate_reply([{"role": "user", "content": prompt}], is_owner=is_owner)
+    return reply
+
+
+# ---------------- 5. GitHub Public Repo Analyzer ----------------
+async def analyze_github_repo(url: str, is_owner: bool = False) -> str:
+    m = re.search(r"github\.com/([\w.-]+)/([\w.-]+)", url)
+    if not m:
+        raise RuntimeError("Invalid GitHub URL. Example: https://github.com/user/repo")
+    owner, repo = m.group(1), m.group(2).removesuffix(".git")
+    async with httpx.AsyncClient(timeout=30) as client:
+        meta_r = await client.get(f"https://api.github.com/repos/{owner}/{repo}")
+        if meta_r.status_code != 200:
+            raise RuntimeError("Repository not found or is private.")
+        meta = meta_r.json()
+        tree_r = await client.get(f"https://api.github.com/repos/{owner}/{repo}/contents")
+        files = [f["name"] for f in tree_r.json()] if tree_r.status_code == 200 else []
+        readme_r = await client.get(
+            f"https://raw.githubusercontent.com/{owner}/{repo}/{meta.get('default_branch', 'main')}/README.md"
+        )
+        readme = readme_r.text[:6000] if readme_r.status_code == 200 else "No README found."
+
+    prompt = (
+        f"GitHub Repo: {owner}/{repo}\n"
+        f"Language: {meta.get('language')} | Stars: {meta.get('stargazers_count')}\n"
+        f"Description: {meta.get('description')}\n"
+        f"Root Files: {', '.join(files[:30])}\n\n"
+        f"README excerpt:\n{readme}\n\n"
+        "Give a sharp technical breakdown: what this repo does, architecture, strengths, potential issues, and how to deploy/upgrade it."
+    )
+    reply, _ = await generate_reply([{"role": "user", "content": prompt}], is_owner=is_owner)
+    return reply
+
+
+# ---------------- 6. Project ZIP Builder (/buildzip) ----------------
+async def build_project_zip(idea: str, is_owner: bool = False) -> tuple[bytes, str]:
+    prompt = (
+        f"Create a complete, clean, runnable project for this request:\n{idea}\n\n"
+        "Return ONLY valid JSON (no markdown fences) with this exact structure:\n"
+        '{"project_name": "my-project", "files": {"README.md": "...", "main.py": "...", "requirements.txt": "..."}}\n'
+        "Include real, working, syntax-valid code in every file."
+    )
+    raw, _ = await generate_reply([{"role": "user", "content": prompt}], is_owner=is_owner)
+    cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start == -1 or end == -1:
+        raise RuntimeError("AI did not return a structured project bundle. Try adding more details.")
+    data = json.loads(cleaned[start : end + 1])
+    proj_name = re.sub(r"[^a-zA-Z0-9_-]", "_", data.get("project_name", "azai_project"))[:32]
+    files: dict[str, str] = data.get("files", {})
+    if not files:
+        raise RuntimeError("Generated project had no files.")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for path, content in files.items():
+            safe_path = path.lstrip("/").replace("..", "")
+            zf.writestr(f"{proj_name}/{safe_path}", str(content))
+    return buf.getvalue(), f"{proj_name}.zip"
+
+
+# ---------------- 7. Smart Reminder Parser (IST Clock Time + Relative Time) ----------------
+def _clean_reminder_task(raw: str) -> str:
+    """Strip Hinglish & English reminder filler words so only the actual task remains."""
+    s = re.sub(r"\s+", " ", raw).strip(" :-,.")
+    # Remove common multi-word Hinglish/English reminder trigger phrases
+    patterns = [
+        r"\b(?:please|pls|plz|bhai|bro|yaar|yar|hey|azai|sun|suno)\b",
+        r"\b(?:remind\s+me|set\s+(?:a\s+)?reminder|reminder\s+set\s*(?:kar\s*dena|kr\s*dena|karna|krna|karo|kro)?|alarm\s+laga\s*(?:dena|do|na)?)\b",
+        r"\b(?:mere\s+ko|mujhe|mujhko|merko|muje|hmko|humko)\b",
+        r"\b(?:yaad\s+dila\s*(?:dena|na|do|de)?|yad\s+dila\s*(?:dena|na|do|de)?|yaad\s+dilana|yad\s+dilana)\b",
+        r"\b(?:message\s+(?:kar\s*dena|kr\s*dena|karna|krna|bhej\s*dena)|msg\s+(?:kar\s*dena|kr\s*dena|karna|krna)|massage\s+(?:kar\s*dena|kr\s*dena|karna|krna))\b",
+        r"\b(?:subah|shaam|sham|raat|rat|dopahar|morning|evening|night|today|aaj|aj|tomorrow|kal)\b",
+        r"\b(?:ke\s+baad|ke\s+bad|baad\s+me|bad\s+me|baad|bad)\b",
+    ]
+    for pat in patterns:
+        s = re.sub(pat, " ", s, flags=re.IGNORECASE)
+
+    # Remove dangling connectors left behind around where the time token used to be
+    s = re.sub(r"\s+", " ", s).strip(" :-,.")
+    prev = None
+    while prev != s:
+        prev = s
+        s = re.sub(
+            r"^(?:at|in|on|to|for|that|of|pr|par|pe|ko|ki|ke|me|mein|se|baje|bj|after)\b[\s,:;-]*",
+            "",
+            s,
+            flags=re.IGNORECASE,
+        ).strip(" :-,.")
+        s = re.sub(
+            r"[\s,:;-]*\b(?:at|in|on|to|for|pr|par|pe|ko|ki|ke|me|mein|baje|bj|after|dena|kar\s+dena|kr\s+dena)$",
+            "",
+            s,
+            flags=re.IGNORECASE,
+        ).strip(" :-,.")
+    # Collapse any stray isolated connector left in the middle like "  pr  "
+    s = re.sub(r"\b(?:pr|par|pe)\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s).strip(" :-,.")
+    if not s:
+        return raw.strip() or "Scheduled Reminder"
+    if s.isupper():
+        s = s.lower()
+    return s[0].upper() + s[1:]
+
+
+def parse_reminder_time(text: str) -> tuple[datetime, str]:
+    now_local = datetime.now(LOCAL_TZ)
+    tl = text.lower()
+    is_evening = any(k in tl for k in ("shaam", "sham", "raat", "rat", "evening", "night"))
+
+    cm = re.search(r"\b(\d{1,2}):(\d{2})\s*(am|pm|baje)?\b", tl)
+    if cm:
+        hour, minute = int(cm.group(1)), int(cm.group(2))
+        ampm = cm.group(3)
+        if ampm == "pm" and hour < 12:
+            hour += 12
+        elif ampm == "am" and hour == 12:
+            hour = 0
+        elif not ampm or ampm == "baje":
+            if is_evening and 1 <= hour <= 11:
+                hour += 12
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            target = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if target <= now_local and not ampm and 1 <= hour <= 11:
+                pm_target = target.replace(hour=hour + 12)
+                if pm_target > now_local:
+                    target = pm_target
+            if target <= now_local:
+                target += timedelta(days=1)
+            raw_clean = (text[: cm.start()] + " " + text[cm.end() :]).strip()
+            return target.astimezone(timezone.utc), _clean_reminder_task(raw_clean)
+
+    hm = re.search(r"\b(\d{1,2})\s*(am|pm|baje)\b", tl)
+    if hm:
+        hour = int(hm.group(1))
+        marker = hm.group(2)
+        if marker == "pm" and hour < 12:
+            hour += 12
+        elif marker == "am" and hour == 12:
+            hour = 0
+        elif marker == "baje" and is_evening and 1 <= hour <= 11:
+            hour += 12
+        if 0 <= hour <= 23:
+            target = now_local.replace(hour=hour, minute=0, second=0, microsecond=0)
+            if target <= now_local and marker == "baje" and 1 <= hour <= 11:
+                pm_target = target.replace(hour=hour + 12)
+                if pm_target > now_local:
+                    target = pm_target
+            if target <= now_local:
+                target += timedelta(days=1)
+            raw_clean = (text[: hm.start()] + " " + text[hm.end() :]).strip()
+            return target.astimezone(timezone.utc), _clean_reminder_task(raw_clean)
+
+    rm = re.search(r"\b(?:in\s+)?(\d+)\s*(s|sec|second|m|min|minute|h|hr|hour|d|day)s?\b", tl)
+    if rm:
+        val = int(rm.group(1))
+        unit = rm.group(2)[0]
+        delta = {
+            "s": timedelta(seconds=val),
+            "m": timedelta(minutes=val),
+            "h": timedelta(hours=val),
+            "d": timedelta(days=val),
+        }[unit]
+        raw_clean = (text[: rm.start()] + " " + text[rm.end() :]).strip()
+        return (now_local + delta).astimezone(timezone.utc), _clean_reminder_task(raw_clean)
+
+    if any(k in tl for k in ("tomorrow", "kal")):
+        return (now_local + timedelta(hours=24)).astimezone(timezone.utc), _clean_reminder_task(text)
+
+    return (now_local + timedelta(minutes=30)).astimezone(timezone.utc), _clean_reminder_task(text)
+
+
+# ---------------- 8. Owner Live Diagnostics (/diag) ----------------
+async def run_diagnostics() -> list[str]:
+    """Tests all configured providers live without leaking any keys."""
+    from database import db
+    lines = [
+        f"• <b>Database:</b> {'✅ MongoDB Atlas' if db.use_mongo else '⚠️ Local JSON'}"
+    ]
+    async with httpx.AsyncClient(timeout=18) as client:
+        # Gemini
+        if Config.GEMINI_API_KEY:
+            ok = False
+            notes = []
+            gem_headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": Config.GEMINI_API_KEY,
+            }
+            gem_models = list(dict.fromkeys([Config.GEMINI_MODEL, "gemini-3.5-flash-lite"]))
+            endpoints = [
+                ("Studio", "https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"),
+            ]
+            if Config.GEMINI_API_KEY.startswith("AQ."):
+                endpoints.append(
+                    ("Vertex", "https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent")
+                )
+            for tag, tmpl in endpoints:
+                last_note = ""
+                for m in gem_models:
+                    try:
+                        r = await client.post(
+                            tmpl.format(m=m),
+                            headers=gem_headers,
+                            json={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+                        )
+                        if r.status_code == 200:
+                            lines.append(f"• <b>Gemini ({tag}):</b> ✅ Working ({m})")
+                            ok = True
+                            break
+                        reason = ""
+                        try:
+                            err_obj = (r.json() or {}).get("error") or {}
+                            reason = err_obj.get("status") or ""
+                        except Exception:
+                            pass
+                        last_note = f"{tag} {r.status_code}" + (f" {reason}" if reason else "")
+                        if r.status_code in (400, 401, 403):
+                            break
+                    except Exception as e:
+                        last_note = f"{tag} {type(e).__name__}"
+                if ok:
+                    break
+                if last_note:
+                    notes.append(last_note)
+            if not ok:
+                lines.append(f"• <b>Gemini:</b> ❌ Failed ({' | '.join(notes)})")
+        else:
+            lines.append("• <b>Gemini:</b> ⚪ Not set")
+
+        # Groq
+        if Config.GROQ_API_KEY:
+            try:
+                r = await client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {Config.GROQ_API_KEY}"},
+                    json={"model": Config.GROQ_MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8},
+                )
+                if r.status_code == 200:
+                    lines.append(f"• <b>Groq:</b> ✅ Working ({Config.GROQ_MODEL})")
+                else:
+                    lines.append(f"• <b>Groq:</b> ❌ HTTP {r.status_code} (check GROQ_API_KEY)")
+            except Exception as e:
+                lines.append(f"• <b>Groq:</b> ❌ {type(e).__name__}")
+        else:
+            lines.append("• <b>Groq:</b> ⚪ Not set")
+
+        # OpenAI
+        if Config.OPENAI_API_KEY:
+            try:
+                r = await client.post(
+                    "https://api.openai.com/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {Config.OPENAI_API_KEY}"},
+                    json={"model": Config.OPENAI_MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8},
+                )
+                if r.status_code == 200:
+                    lines.append(f"• <b>OpenAI:</b> ✅ Working ({Config.OPENAI_MODEL})")
+                else:
+                    reason = ""
+                    try:
+                        err_obj = (r.json() or {}).get("error") or {}
+                        reason = err_obj.get("code") or err_obj.get("type") or ""
+                    except Exception:
+                        pass
+                    lines.append(f"• <b>OpenAI:</b> ❌ HTTP {r.status_code}" + (f" ({reason})" if reason else ""))
+            except Exception as e:
+                lines.append(f"• <b>OpenAI:</b> ❌ {type(e).__name__}")
+        else:
+            lines.append("• <b>OpenAI:</b> ⚪ Not set")
+
+        # NVIDIA NIM
+        if Config.NVIDIA_API_KEY:
+            try:
+                r = await client.post(
+                    "https://integrate.api.nvidia.com/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {Config.NVIDIA_API_KEY}"},
+                    json={"model": Config.NVIDIA_MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8},
+                )
+                if r.status_code == 200:
+                    lines.append(f"• <b>NVIDIA NIM:</b> ✅ Working ({Config.NVIDIA_MODEL})")
+                else:
+                    lines.append(f"• <b>NVIDIA NIM:</b> ❌ HTTP {r.status_code}")
+            except Exception as e:
+                lines.append(f"• <b>NVIDIA NIM:</b> ❌ {type(e).__name__}")
+        else:
+            lines.append("• <b>NVIDIA NIM:</b> ⚪ Not set")
+
+        # OpenRouter
+        if Config.OPENROUTER_API_KEY:
+            try:
+                r = await client.post(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {Config.OPENROUTER_API_KEY}"},
+                    json={"model": Config.OPENROUTER_MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8},
+                )
+                if r.status_code == 200:
+                    lines.append("• <b>OpenRouter:</b> ✅ Working")
+                else:
+                    lines.append(f"• <b>OpenRouter:</b> ❌ HTTP {r.status_code}")
+            except Exception as e:
+                lines.append(f"• <b>OpenRouter:</b> ❌ {type(e).__name__}")
+        else:
+            lines.append("• <b>OpenRouter:</b> ⚪ Not set")
+
+        # Hugging Face Token
+        if Config.HF_API_KEY:
+            try:
+                r = await client.get(
+                    "https://huggingface.co/api/whoami-v2",
+                    headers={"Authorization": f"Bearer {Config.HF_API_KEY}"},
+                )
+                if r.status_code == 200:
+                    lines.append("• <b>Hugging Face:</b> ✅ Token Valid (FLUX Image / Video)")
+                else:
+                    lines.append(f"• <b>Hugging Face:</b> ❌ HTTP {r.status_code}")
+            except Exception as e:
+                lines.append(f"• <b>Hugging Face:</b> ❌ {type(e).__name__}")
+        else:
+            lines.append("• <b>Hugging Face:</b> ⚪ Not set (Pollinations fallback active)")
+
+        # fal.ai
+        lines.append(
+            "• <b>fal.ai Video:</b> ✅ Configured" if Config.FAL_API_KEY else "• <b>fal.ai Video:</b> ⚪ Optional (using HF)"
+        )
+
+        # Gmail SMTP
+        lines.append(
+            "• <b>Gmail OTP SMTP:</b> ✅ Configured"
+            if (Config.SMTP_EMAIL and Config.SMTP_APP_PASSWORD)
+            else "• <b>Gmail OTP SMTP:</b> ❌ Missing"
+        )
+
+    return lines
+
+
+# ---------------- 9. PDF & Code/Text Document Extractor ----------------
+ALLOWED_TEXT_EXTS = {
+    ".txt", ".py", ".js", ".ts", ".jsx", ".tsx", ".json", ".md", ".html", ".css",
+    ".java", ".c", ".cpp", ".h", ".go", ".rs", ".php", ".rb", ".sh", ".yml",
+    ".yaml", ".toml", ".ini", ".cfg", ".csv", ".sql", ".xml", ".log", ".env",
+}
+
+
+def extract_document_text(file_bytes: bytes, filename: str) -> str:
+    """Extracts readable text from uploaded PDFs or code/text files (up to 14,000 chars)."""
+    lower = (filename or "").lower()
+    if lower.endswith(".pdf"):
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(file_bytes))
+            pages = []
+            for p in reader.pages[:25]:
+                txt = p.extract_text() or ""
+                if txt.strip():
+                    pages.append(txt.strip())
+            joined = "\n\n".join(pages).strip()
+            if not joined:
+                raise RuntimeError("This PDF appears to be scanned/image-only and has no readable text.")
+            return joined[:14000]
+        except RuntimeError:
+            raise
+        except Exception:
+            raise RuntimeError("Could not read this PDF file. Please make sure it is not password-protected.")
+
+    ext = "." + lower.rsplit(".", 1)[-1] if "." in lower else ""
+    if ext in ALLOWED_TEXT_EXTS or not ext:
+        try:
+            text = file_bytes.decode("utf-8", errors="replace").strip()
+            if not text:
+                raise RuntimeError("The uploaded file is empty.")
+            return text[:14000]
+        except RuntimeError:
+            raise
+        except Exception:
+            raise RuntimeError("Could not decode this text/code file.")
+
+    raise RuntimeError(
+        "Unsupported file type. Send a PDF or text/code file (.txt, .py, .js, .json, .md, .csv, .html)."
+    )
