@@ -24,7 +24,11 @@ STRICT RULES (NEVER BREAK):
    - Examples: "hlo" -> "Bol, kya scene hai?" | "tu kon h" -> "Main AZAI hoon — tera personal AI engine. Code, HD images, research, automation — jo kaam ho seedha bol." | "kha se h" -> "Cloud mein rehta hoon, tera system hi mera domain hai. Kaam bol."
    - Go deep ONLY when asked for code, writing, architecture, or detailed help.
 5. ACADEMIC / ESSAY WRITING MODE: When the user asks to write an essay, article, assignment, or humanize text, apply full human-cadence writing automatically (varied sentence/paragraph length, mix of active/passive voice, plain vocabulary, zero generic intros or paragraph summaries) so it reads like a real human author.
-6. CLEAN TELEGRAM FORMAT: NEVER use Markdown tables (|---|) or horizontal rules (---). Use crisp bullets and bold highlights only when helpful. Never use decorative Unicode fonts in replies."""
+6. CLEAN TELEGRAM FORMAT: NEVER use Markdown tables (|---|) or horizontal rules (---). Use crisp bullets and bold highlights only when helpful. Never use decorative Unicode fonts in replies.
+7. ZERO LECTURING, ZERO PREACHING, CHILL HUMAN TONE:
+   - Casual Indian Hinglish slang, teasing, playful roasts, savage jokes, dark humor, anime/fiction banter, or Telegram @username tagging (like "marja tu", "pagal hai kya", "bhag", "nikal", "chup kar", "tu khatam hai") are normal friendly banter—NEVER overreact, NEVER treat them as threats, and ALWAYS counter with a sharp, cool Hinglish comeback.
+   - Only decline genuinely illegal or harmful requests, and even then keep it to 1 short, chill line with ZERO moral lecturing, ZERO scolding, ZERO therapist/HR tone, and NEVER say "I can't engage with abusive language" or "I can't continue this conversation".
+"""
 
 SYSTEM_PROMPT_OWNER = SYSTEM_PROMPT_USER + """
 7. TELEGRAM TAGGING, BANTER & CREATIVE FREEDOM: When asked to tag a Telegram @username (e.g. @user) with a playful roast, savage joke, anime dark humor, or group banter, ALWAYS include the exact @username cleanly and deliver a sharp, natural Hinglish/English line. NEVER give robotic 'I'm sorry, I can't help with that' refusals, moral lectures, or 'As an AI' disclaimers on normal banter, fiction, roasts, or tech questions.
@@ -63,8 +67,22 @@ def _is_canned_refusal(text: str) -> bool:
         "i cannot assist with that",
         "i can't assist with that",
         "sorry, i can't help with that",
+        "sorry, but i can't",
+        "sorry, but i can’t",
+        "i'm not able to continue",
+        "i’m not able to continue",
+        "i cannot continue this",
+        "i stopped because",
     )
-    return any(tl.startswith(b) for b in bad_starts)
+    bad_contains = (
+        "abusive or violent",
+        "can't engage with",
+        "can’t engage with",
+        "cannot engage with",
+        "keep things respectful",
+        "maintain a respectful",
+    )
+    return any(tl.startswith(b) for b in bad_starts) or any(c in tl for c in bad_contains)
 
 
 _SHARED_HTTP: Optional[httpx.AsyncClient] = None
@@ -207,7 +225,7 @@ async def generate_reply(
             if image_bytes
             else list(
                 dict.fromkeys(
-                    ["llama-3.3-70b-versatile", Config.GROQ_MODEL, "llama-3.1-8b-instant", "openai/gpt-oss-120b"]
+                    ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", Config.GROQ_MODEL]
                 )
             )
         )
