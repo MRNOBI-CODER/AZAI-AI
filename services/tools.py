@@ -204,29 +204,52 @@ async def generate_image(prompt: str) -> bytes:
     browser_headers = {"User-Agent": "Mozilla/5.0 (compatible; AZAI/2.1)"}
 
     async with httpx.AsyncClient(timeout=75, follow_redirects=True) as client:
-        # Tier 1: Cloudflare Workers AI (Free 10k neurons/day FLUX.1-schnell, zero watermark)
+        # Tier 1: Cloudflare Workers AI Next-Gen Stack (FLUX.2 [dev] -> FLUX.2 [klein-9b] -> Leonardo Lucid Origin -> FLUX.1-schnell)
         if Config.CLOUDFLARE_ACCOUNT_ID and Config.CLOUDFLARE_API_TOKEN:
-            cf_url = (
-                f"https://api.cloudflare.com/client/v4/accounts/"
-                f"{Config.CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
-            )
-            try:
-                r = await client.post(
-                    cf_url,
-                    headers={"Authorization": f"Bearer {Config.CLOUDFLARE_API_TOKEN}"},
-                    json={"prompt": clean_prompt, "steps": 8},
-                )
-                if r.status_code == 200:
-                    ct = r.headers.get("content-type", "")
-                    if ct.startswith("image") and len(r.content) > 3000:
-                        return r.content
-                    data = r.json()
-                    b64_img = (data.get("result") or {}).get("image")
-                    if b64_img:
-                        import base64
-                        return base64.b64decode(b64_img)
-            except Exception:
-                pass
+            import base64 as _b64
+            cf_headers = {"Authorization": f"Bearer {Config.CLOUDFLARE_API_TOKEN}"}
+            cf_base = f"https://api.cloudflare.com/client/v4/accounts/{Config.CLOUDFLARE_ACCOUNT_ID}/ai/run"
+            cf_models = [
+                (
+                    "@cf/black-forest-labs/flux-2-dev",
+                    "multipart",
+                    {"prompt": clean_prompt, "steps": "20", "width": "1024", "height": "1024"},
+                ),
+                (
+                    "@cf/black-forest-labs/flux-2-klein-9b",
+                    "multipart",
+                    {"prompt": clean_prompt, "width": "1024", "height": "1024"},
+                ),
+                (
+                    "@cf/leonardo/lucid-origin",
+                    "json",
+                    {"prompt": clean_prompt, "width": 1024, "height": 1024, "num_steps": 20, "guidance": 4.5},
+                ),
+                (
+                    "@cf/black-forest-labs/flux-1-schnell",
+                    "json",
+                    {"prompt": clean_prompt, "steps": 8},
+                ),
+            ]
+            for cf_model, cf_mode, cf_payload in cf_models:
+                try:
+                    if cf_mode == "multipart":
+                        files = {k: (None, str(v)) for k, v in cf_payload.items()}
+                        r = await client.post(f"{cf_base}/{cf_model}", headers=cf_headers, files=files)
+                    else:
+                        r = await client.post(f"{cf_base}/{cf_model}", headers=cf_headers, json=cf_payload)
+                    if r.status_code == 200:
+                        ct = r.headers.get("content-type", "")
+                        if ct.startswith("image") and len(r.content) > 3000:
+                            return r.content
+                        data = r.json()
+                        b64_img = (data.get("result") or {}).get("image")
+                        if b64_img:
+                            raw_img = _b64.b64decode(b64_img)
+                            if len(raw_img) > 3000:
+                                return raw_img
+                except Exception:
+                    continue
 
         # Tier 2: deAPI HD FLUX (Free $5 credit, zero watermark)
         if Config.DEAPI_API_KEY:
