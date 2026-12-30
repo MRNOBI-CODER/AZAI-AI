@@ -12,6 +12,9 @@ from aiogram.types import (
     ChatPermissions,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
     LabeledPrice,
     Message,
     PreCheckoutQuery,
@@ -30,7 +33,7 @@ from bot.helpers import (
 )
 from config import Config
 from database import db, utcnow
-from services.ai_router import AIUnavailableError, detect_natural_intent, generate_reply, transcribe_voice, _safe_err
+from services.ai_router import AIUnavailableError, detect_natural_intent, generate_reply, generate_reply_stream, transcribe_voice, _safe_err
 from services.studio import (
     generate_pdf_doc,
     generate_pptx_deck,
@@ -45,7 +48,10 @@ from services.tools import (
     analyze_youtube,
     build_project_zip,
     download_social_media,
+    edit_image_flux2,
     generate_image,
+    get_reel_stream_info,
+    search_reels_nologin,
     parse_reminder_time,
     extract_document_text,
     run_diagnostics,
@@ -55,7 +61,50 @@ from services.verification import generate_otp, is_valid_email, send_otp_email
 from ui.fonts import BRAND, DIV, stylize
 
 router = Router()
+
+
+class StyledButton(InlineKeyboardButton):
+    """Telegram Bot API 9.4 colored inline button ('primary'=Blue, 'success'=Green, 'danger'=Red)."""
+    style: Optional[str] = None
 _BOT_ME_CACHE = None
+_REELS_QUEUE: dict[int, dict] = {}
+_LAST_PHOTO_CTX: dict[int, dict] = {}
+
+
+def _img_style_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                StyledButton(text=f"🎌 {stylize('Anime')}", callback_data="img_restyle:anime", style="primary"),
+                StyledButton(text=f"🌃 {stylize('Cyberpunk')}", callback_data="img_restyle:cyberpunk", style="primary"),
+            ],
+            [
+                StyledButton(text=f"✨ {stylize('Ghibli')}", callback_data="img_restyle:ghibli", style="success"),
+                StyledButton(text=f"🔄 {stylize('Regenerate')}", callback_data="img_regen", style="success"),
+            ],
+        ]
+    )
+
+
+def _auto_extract_memory(text: str) -> Optional[str]:
+    """Silently detects enduring user facts ('mera naam X hai', 'yaad rakhna ...', 'remember that ...')."""
+    import re as _re
+    t = (text or "").strip()
+    if len(t) < 8 or len(t) > 180 or t.endswith("?"):
+        return None
+    patterns = [
+        r"(?:yaad\s+rakhna|yad\s+rakhna|remember\s+that|note\s+kar\s+le|don'?t\s+forget)\s*[:,-]?\s*(.+)",
+        r"\b(mera\s+(?:naam|name|birthday|exam|college|city|gaav|kaam)\s+.{3,90})",
+        r"\b(my\s+(?:name|birthday|exam|college|job|goal)\s+is\s+.{2,90})",
+        r"\b(main\s+[A-Za-z0-9\s]{2,35}\s+(?:me|mein)\s+rehta\s+h(?:oon|u|ai))",
+    ]
+    for pat in patterns:
+        m = _re.search(pat, t, flags=_re.IGNORECASE)
+        if m:
+            fact = m.group(1).strip(" .!?,")
+            if 5 <= len(fact) <= 140:
+                return fact
+    return None
 
 
 async def _get_bot_me(bot: Bot):
@@ -101,7 +150,7 @@ async def guard_access(message: Message, feature: str) -> Optional[dict]:
         if user.get("trial_used", 0) >= Config.TRIAL_MESSAGES:
             kb = InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [InlineKeyboardButton(text=f"🔐 {stylize('Verify Gmail & Unlock Free Credits')}", callback_data="start_verify")]
+                    [StyledButton(text=f"🔐 {stylize('Verify Gmail & Unlock Free Credits')}", callback_data="start_verify", style="success")]
                 ]
             )
             await send_with_custom_media(
@@ -126,11 +175,12 @@ async def guard_access(message: Message, feature: str) -> Optional[dict]:
         ref_link = f"https://t.me/{me.username}?start=ref_{uid}"
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text=f"⚡ {stylize('Upgrade Plan (Pro / Max)')}", callback_data="open_plans")],
+                [StyledButton(text=f"⚡ {stylize('Upgrade Plan (Pro / Max)')}", callback_data="open_plans", style="success")],
                 [
-                    InlineKeyboardButton(
+                    StyledButton(
                         text=f"🎁 {stylize('Refer Friends (+100 Credits)')}",
                         url=f"https://t.me/share/url?url={ref_link}&text=Try%20AZAI%20-%20Next-Gen%20AI%20Assistant!",
+                        style="primary",
                     )
                 ],
             ]
@@ -201,7 +251,7 @@ async def on_added_to_group(event: ChatMemberUpdated, bot: Bot):
     ref_url = f"https://t.me/{me.username}?start=ref_{adder.id}"
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=f"🚀 {stylize('Try AZAI Free in DM')}", url=ref_url)]
+            [StyledButton(text=f"🚀 {stylize('Try AZAI Free in DM')}", url=ref_url, style="success")]
         ]
     )
     await bot.send_message(
@@ -280,15 +330,16 @@ async def _send_welcome_home(message: Message):
     rows = []
     if Config.BASE_URL.startswith("https://"):
         rows.append([
-            InlineKeyboardButton(
+            StyledButton(
                 text=f"🚀 {stylize('Open AZAI Studio')}",
                 web_app=WebAppInfo(url=f"{Config.BASE_URL}/studio"),
+                style="primary",
             )
         ])
     rows.extend([
         [
-            InlineKeyboardButton(text=f"👤 {stylize('Profile & Credits')}", callback_data="open_profile"),
-            InlineKeyboardButton(text=f"⚡ {stylize('Upgrade Plan')}", callback_data="open_plans"),
+            StyledButton(text=f"👤 {stylize('Profile & Credits')}", callback_data="open_profile", style="primary"),
+            StyledButton(text=f"⚡ {stylize('Upgrade Plan')}", callback_data="open_plans", style="success"),
         ],
         [
             InlineKeyboardButton(text=f"🌐 {stylize('My Sites')}", callback_data="open_mysites"),
@@ -299,8 +350,8 @@ async def _send_welcome_home(message: Message):
             InlineKeyboardButton(text=f"🎁 {stylize('Refer & Earn')}", callback_data="open_refer"),
         ],
         [
-            InlineKeyboardButton(text=f"📢 {stylize('Updates')}", url=Config.UPDATES_URL),
-            InlineKeyboardButton(text=f"💬 {stylize('Support')}", url=Config.SUPPORT_URL),
+            StyledButton(text=f"📢 {stylize('Updates')}", url=Config.UPDATES_URL, style="primary"),
+            StyledButton(text=f"💬 {stylize('Support')}", url=Config.SUPPORT_URL, style="primary"),
         ],
     ])
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
@@ -346,6 +397,9 @@ async def cmd_help(message: Message):
         f"• /pdf &lt;topic&gt; — Formatted PDF study notes / report ({c['pdf']} credits)\n"
         f"• /voice &lt;text&gt; — Studio Neural MP3 voiceover ({c['tts']} credits)\n"
         f"• /img &lt;prompt&gt; — Generate Studio HD FLUX images ({c['img']} credits)\n"
+        f"• /edit &lt;prompt&gt; — FLUX.2 Photo Editor &amp; Photo-to-Anime (reply to any photo) ({c['edit']} credits)\n"
+        f"• /reel &lt;insta_url&gt; — Watch/Download Insta Reels WITHOUT login ({c['media']} credits)\n"
+        f"• /reels [topic] — Watch endless vertical Reels inside Telegram, zero login ({c['reels']} credits)\n"
         f"• /instructions &lt;rules&gt; — Set your custom AI instructions\n"
         f"• /search &lt;query&gt; — Web search + Flight/Cab/Shopping links ({c['search']} credits)\n"
         f"• /yt &lt;url&gt; — YouTube summary, script & SEO tags ({c['yt']} credits)\n"
@@ -358,8 +412,8 @@ async def cmd_help(message: Message):
     help_kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text=f"📢 {stylize('Updates')}", url=Config.UPDATES_URL),
-                InlineKeyboardButton(text=f"💬 {stylize('Support')}", url=Config.SUPPORT_URL),
+                StyledButton(text=f"📢 {stylize('Updates')}", url=Config.UPDATES_URL, style="primary"),
+                StyledButton(text=f"💬 {stylize('Support')}", url=Config.SUPPORT_URL, style="primary"),
             ]
         ]
     )
@@ -408,7 +462,7 @@ async def _send_profile(target_msg: Message, uid: int):
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text=f"⚡ {stylize('Upgrade')}", callback_data="open_plans"),
+                StyledButton(text=f"⚡ {stylize('Upgrade')}", callback_data="open_plans", style="success"),
                 InlineKeyboardButton(text=f"🔗 {stylize('Apps')}", callback_data="open_apps"),
             ],
             [
@@ -672,9 +726,10 @@ async def _send_refer(target_msg: Message, uid: int):
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(
+                StyledButton(
                     text=f"📤 {stylize('Share Referral Link')}",
                     url=f"https://t.me/share/url?url={ref_link}&text=Try%20AZAI%20-%20Next-Gen%20AI%20Assistant!",
+                    style="success",
                 )
             ]
         ]
@@ -732,15 +787,15 @@ async def cmd_plan(message: Message):
 async def _send_plans(target_msg: Message):
     p = Config.PLANS
     rows = [
-        [InlineKeyboardButton(text=f"⚡ {stylize('Mini')} — ₹{p['mini']['price_inr']}/mo (2,000 cr)", callback_data="buy_upi:mini")],
-        [InlineKeyboardButton(text=f"🚀 {stylize('Pro')} — ₹{p['pro']['price_inr']}/mo (5,000 cr)", callback_data="buy_upi:pro")],
-        [InlineKeyboardButton(text=f"👑 {stylize('Max')} — ₹{p['max']['price_inr']}/mo (15,000 cr)", callback_data="buy_upi:max")],
+        [StyledButton(text=f"⚡ {stylize('Mini')} — ₹{p['mini']['price_inr']}/mo (2,000 cr)", callback_data="buy_upi:mini", style="primary")],
+        [StyledButton(text=f"🚀 {stylize('Pro')} — ₹{p['pro']['price_inr']}/mo (5,000 cr)", callback_data="buy_upi:pro", style="success")],
+        [StyledButton(text=f"👑 {stylize('Max')} — ₹{p['max']['price_inr']}/mo (15,000 cr)", callback_data="buy_upi:max", style="success")],
     ]
     if Config.ENABLE_STARS:
         rows.append(
             [
-                InlineKeyboardButton(text=f"⭐ {stylize('Pro')} ({p['pro']['stars']} Stars)", callback_data="buy_stars:pro"),
-                InlineKeyboardButton(text=f"⭐ {stylize('Max')} ({p['max']['stars']} Stars)", callback_data="buy_stars:max"),
+                StyledButton(text=f"⭐ {stylize('Pro')} ({p['pro']['stars']} Stars)", callback_data="buy_stars:pro", style="primary"),
+                StyledButton(text=f"⭐ {stylize('Max')} ({p['max']['stars']} Stars)", callback_data="buy_stars:max", style="primary"),
             ]
         )
     rows.append([InlineKeyboardButton(text=f"🎁 {stylize('Refer Friends for Free Credits')}", callback_data="open_refer")])
@@ -817,6 +872,209 @@ async def on_successful_stars_payment(message: Message, bot: Bot):
 # ===========================================================================
 # Feature Commands
 # ===========================================================================
+def _is_photo_edit_request(text: str) -> bool:
+    """Detects natural Hinglish/English photo editing or style-transfer requests."""
+    import re as _re
+    tl = (text or "").strip().lower()
+    if not tl:
+        return False
+    if tl.startswith("/edit"):
+        return True
+    return bool(
+        _re.search(
+            r"\b(edit\s+(?:this|kar\w*|kr\w*|photo|image|pic)|"
+            r"(?:anime|ghibli|cartoon|cyberpunk|sketch|oil\s+painting|3d|pixar|gta|cinematic|bw|black\s+and\s+white|portrait|avatar)\s*(?:bana\w*|bna\w*|kar\w*|kr\w*|style|me\s+convert|mein\s+convert|filter|edit)?|"
+            r"(?:convert|turn|transform|make)\s+(?:this|it|me|him|her|photo|image)?\s*(?:into|to|in)\b|"
+            r"(?:background|bg)\s+(?:change|hata|remove|replace|badal|laga)|"
+            r"(?:change|replace|remove|add)\s+(?:the\s+)?(?:background|bg|outfit|clothes|suit|hair|glasses|sunglasses|sky|lighting)|"
+            r"(?:suit|jacket|glasses|chashma|cap|crown|hoodie)\s+pehna\w*|"
+            r"isko\s+.{2,45}\s+b[ae]?na\w*)\b",
+            tl,
+        )
+    )
+
+
+async def _run_flux2_edit(message: Message, bot: Bot, user: dict, photo_file_id: str, prompt: str):
+    """Downloads a Telegram photo and edits/transforms it via Cloudflare FLUX.2 [dev]."""
+    uid = user["user_id"]
+    clean_prompt = prompt.strip()
+    if clean_prompt.lower().startswith("/edit"):
+        clean_prompt = clean_prompt[5:].strip()
+    if not clean_prompt:
+        await message.answer("Usage: Reply to any photo with <code>/edit turn into high-budget MAPPA anime style</code>", parse_mode="HTML")
+        return
+    await bot.send_chat_action(message.chat.id, "upload_photo")
+    status = await message.answer("🎨 <b>FLUX.2 Studio:</b> Editing your photo...", parse_mode="HTML")
+    try:
+        file = await bot.get_file(photo_file_id)
+        buf = await bot.download_file(file.file_path)
+        edited_bytes = await edit_image_flux2(buf.read(), clean_prompt)
+        await charge_credits(bot, user, "edit", clean_prompt[:120])
+        sent_photo = await message.answer_photo(
+            BufferedInputFile(edited_bytes, filename="azai_flux2_edit.png"),
+            caption=f"<b>✨ {BRAND} {stylize('FLUX.2 Photo Studio')}</b>\nEdit: {esc(clean_prompt[:180])}",
+            parse_mode="HTML",
+            reply_markup=_img_style_kb(),
+        )
+        if sent_photo and sent_photo.photo:
+            _LAST_PHOTO_CTX[uid] = {"file_id": sent_photo.photo[-1].file_id, "prompt": clean_prompt}
+        await status.delete()
+    except Exception as e:
+        await send_log(bot, f"<b>#EDIT_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+        await status.edit_text("FLUX.2 Photo Editor is temporarily busy. Your credits were not deducted.")
+
+
+async def _play_reel_from_queue(target_msg: Message, bot: Bot, user: dict, uid: int):
+    """Plays the current reel from the user's No-Login Reels Queue with Next/Audio buttons."""
+    q = _REELS_QUEUE.get(uid)
+    if not q or not q.get("items"):
+        await target_msg.answer("No reels loaded. Run <code>/reels anime</code> or <code>/reels trending</code>!", parse_mode="HTML")
+        return
+    items = q["items"]
+    idx = q.get("idx", 0)
+    if idx >= len(items):
+        idx = 0
+    item = items[idx]
+    q["idx"] = (idx + 1) % len(items)
+    q["current_url"] = item["url"]
+
+    await bot.send_chat_action(target_msg.chat.id, "upload_video")
+    status = await target_msg.answer(f"🎬 Loading Reel ({idx + 1}/{len(items)}) — <i>{esc(q['topic'])}</i>...", parse_mode="HTML")
+    try:
+        data, fname, title = await download_social_media(item["url"], audio_only=False)
+        await charge_credits(bot, user, "reels", q["topic"][:60])
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    StyledButton(text=f"⏭️ {stylize('Next Reel')}", callback_data="reels_next", style="success"),
+                    StyledButton(text=f"🎵 {stylize('Get MP3')}", callback_data="reels_audio", style="primary"),
+                ]
+            ]
+        )
+        await target_msg.answer_video(
+            BufferedInputFile(data, filename=fname),
+            caption=(
+                f"<b>🎬 {BRAND} {stylize('No-Login Reels')}</b>  <code>[{idx + 1}/{len(items)}]</code>\n"
+                f"{esc(title or item['title'])}\n"
+                f"<i>Topic: #{esc(q['topic'].replace(' ', ''))} • Zero Login</i>"
+            ),
+            parse_mode="HTML",
+            supports_streaming=True,
+            reply_markup=kb,
+        )
+        await status.delete()
+    except Exception as e:
+        await send_log(bot, f"<b>#REELS_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[StyledButton(text=f"⏭️ {stylize('Try Next Reel')}", callback_data="reels_next", style="success")]]
+        )
+        await status.edit_text("That reel was unavailable. Tap Next Reel to skip!", reply_markup=kb)
+
+
+async def _exec_chain(message: Message, bot: Bot, user: dict, steps: list[str], arg: str):
+    """
+    AZAI v5.0 Multi-Step Chained Agent:
+    Runs 2-3 tools sequentially and pipes context from earlier steps into later steps.
+    Example: Search -> PDF -> Voiceover MP3.
+    """
+    uid = user["user_id"]
+    total = len(steps)
+    labels = {
+        "search": "🔍 Live Web Research",
+        "xray": "🧬 Website X-Ray",
+        "pdf": "📄 PDF Studio",
+        "ppt": "📊 PowerPoint Deck",
+        "site": "🌐 Live Website",
+        "tts": "🎙️ Neural Voiceover",
+        "img": "🎨 FLUX HD Image",
+    }
+    plan_txt = " → ".join(labels.get(s, s.upper()) for s in steps)
+    status = await message.answer(
+        f"<b>⚡ {BRAND} {stylize('Chained Agent')}</b> ({total} steps)\n"
+        f"{DIV}\n"
+        f"Plan: {plan_txt}\n\n"
+        f"⏳ Starting Step 1/{total}...",
+        parse_mode="HTML",
+    )
+    shared_ctx = ""
+    completed: list[str] = []
+    try:
+        for i, step in enumerate(steps, 1):
+            await status.edit_text(
+                f"<b>⚡ {BRAND} {stylize('Chained Agent')}</b> ({i}/{total})\n"
+                f"{DIV}\n"
+                f"Running: <b>{labels.get(step, step.upper())}</b>...",
+                parse_mode="HTML",
+            )
+            if step == "search":
+                reply, buttons = await web_search_and_links(arg, is_owner=is_owner(uid))
+                shared_ctx = reply[:3500]
+                completed.append("🔍 Research")
+                kb = (
+                    InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, url=u)] for t, u in buttons])
+                    if buttons else None
+                )
+                await send_long_text(message, reply, reply_markup=kb)
+            elif step == "xray":
+                import re as _re
+                um = _re.search(r"(https?://[^\s]+)", arg)
+                if um:
+                    res = await xray_website(um.group(1))
+                    shared_ctx = res.get("rebuild_context", "")[:3500]
+                    completed.append("🧬 X-Ray")
+            elif step == "pdf":
+                topic_in = f"{arg}\n\nVerified Research Context:\n{shared_ctx}" if shared_ctx else arg
+                pdf_bytes, fname = await generate_pdf_doc(topic_in)
+                await message.answer_document(
+                    BufferedInputFile(pdf_bytes, filename=fname),
+                    caption=f"<b>📄 {BRAND} {stylize('Chain PDF Ready')}</b>",
+                    parse_mode="HTML",
+                )
+                completed.append("📄 PDF")
+            elif step == "ppt":
+                topic_in = f"{arg}\n\nVerified Research Context:\n{shared_ctx}" if shared_ctx else arg
+                pptx_bytes, fname = await generate_pptx_deck(topic_in)
+                await message.answer_document(
+                    BufferedInputFile(pptx_bytes, filename=fname),
+                    caption=f"<b>📊 {BRAND} {stylize('Chain PPT Ready')}</b>",
+                    parse_mode="HTML",
+                )
+                completed.append("📊 PPT")
+            elif step == "site":
+                await _run_site_build(message, bot, user, arg, ref_ctx=shared_ctx)
+                completed.append("🌐 Site")
+            elif step == "tts":
+                voice_src = shared_ctx[:900] if shared_ctx else arg
+                mp3_bytes, label = await generate_tts_mp3(voice_src)
+                await message.answer_audio(
+                    BufferedInputFile(mp3_bytes, filename="azai_chain_voice.mp3"),
+                    title="AZAI Chained Summary",
+                    performer=label,
+                    caption=f"<b>🎙️ {BRAND} {stylize('Chain Voiceover')}</b> ({esc(label)})",
+                    parse_mode="HTML",
+                )
+                completed.append("🎙️ Voice")
+            elif step == "img":
+                img_bytes = await generate_image(arg)
+                await message.answer_photo(
+                    BufferedInputFile(img_bytes, filename="azai_chain_img.png"),
+                    caption=f"<b>🎨 {BRAND} {stylize('Chain Visual')}</b>",
+                    parse_mode="HTML",
+                )
+                completed.append("🎨 Image")
+
+        await charge_credits(bot, user, "chain", f"{'+'.join(steps)}: {arg[:60]}")
+        await status.edit_text(
+            f"<b>✅ {BRAND} {stylize('Chain Complete')}</b>\n"
+            f"{DIV}\n"
+            f"Executed: {' → '.join(completed)}",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        await send_log(bot, f"<b>#CHAIN_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+        await status.edit_text(f"Chain stopped at step {len(completed) + 1}. Completed: {', '.join(completed) or 'None'}.")
+
+
 async def _exec_feature(message: Message, bot: Bot, user: dict, feature: str, arg: str):
     uid = user["user_id"]
     if feature == "img":
@@ -825,11 +1083,14 @@ async def _exec_feature(message: Message, bot: Bot, user: dict, feature: str, ar
         try:
             img_bytes = await generate_image(arg)
             await charge_credits(bot, user, "img", arg)
-            await message.answer_photo(
+            sent_img = await message.answer_photo(
                 BufferedInputFile(img_bytes, filename="azai_image.png"),
                 caption=f"<b>🎨 {stylize('Generated by AZAI')}</b>\nPrompt: {esc(arg[:200])}",
                 parse_mode="HTML",
+                reply_markup=_img_style_kb(),
             )
+            if sent_img and sent_img.photo:
+                _LAST_PHOTO_CTX[uid] = {"file_id": sent_img.photo[-1].file_id, "prompt": arg}
             await status.delete()
         except Exception as e:
             await send_log(bot, f"<b>#IMG_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
@@ -891,21 +1152,37 @@ async def _exec_feature(message: Message, bot: Bot, user: dict, feature: str, ar
         is_yt = "youtu" in arg.lower()
         rows = [
             [
-                InlineKeyboardButton(text=f"▶️ {stylize('Play Video')}", callback_data="media_act:video"),
-                InlineKeyboardButton(text=f"🎵 {stylize('Play MP3')}", callback_data="media_act:audio"),
+                StyledButton(text=f"▶️ {stylize('Play Video')}", callback_data="media_act:video", style="success"),
+                StyledButton(text=f"🎵 {stylize('Play MP3')}", callback_data="media_act:audio", style="primary"),
             ]
         ]
         if is_yt:
-            rows.append([InlineKeyboardButton(text=f"📝 {stylize('AI Summary & Tags')}", callback_data="media_act:yt")])
+            rows.append([StyledButton(text=f"📝 {stylize('AI Summary & Tags')}", callback_data="media_act:yt", style="primary")])
         kb = InlineKeyboardMarkup(inline_keyboard=rows)
         reply_fn = message.reply if message.chat.type in ("group", "supergroup") else message.answer
+        is_insta = any(h in arg.lower() for h in ("instagram.com", "instagr.am"))
+        sub_note = "Zero Instagram login required — play directly here:" if is_insta else "Choose what you want to do with this link:"
         await reply_fn(
-            f"<b>🎬 {BRAND} {stylize('Media Link Detected')}</b>\n"
+            f"<b>🎬 {BRAND} {stylize('No-Login Reel Player' if is_insta else 'Media Link Detected')}</b>\n"
             f"{DIV}\n"
-            f"Choose what you want to do with this link:",
+            f"{sub_note}",
             parse_mode="HTML",
             reply_markup=kb,
         )
+
+    elif feature == "reels":
+        status = await message.answer(f"🎬 Finding No-Login Reels for <b>{esc(arg)}</b>...", parse_mode="HTML")
+        try:
+            items = await search_reels_nologin(arg, limit=8)
+            if not items:
+                await status.edit_text("No public reels found for that topic. Try <code>/reels anime</code> or <code>/reels trending</code>.", parse_mode="HTML")
+                return
+            _REELS_QUEUE[uid] = {"topic": arg, "items": items, "idx": 0, "current_url": items[0]["url"]}
+            await status.delete()
+            await _play_reel_from_queue(message, bot, user, uid)
+        except Exception as e:
+            await send_log(bot, f"<b>#REELS_SEARCH_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+            await status.edit_text("Reels feed is temporarily busy. Try again in a moment.")
 
     elif feature == "remind":
         run_at_utc, task_text = parse_reminder_time(arg)
@@ -948,7 +1225,7 @@ async def _exec_feature(message: Message, bot: Bot, user: dict, feature: str, ar
                 f"<b>Audit Findings:</b>\n{issues_txt}"
             )
             kb = InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text=f"⚡ {stylize('Build My Own Version')}", callback_data="xray_rebuild")]]
+                inline_keyboard=[[StyledButton(text=f"⚡ {stylize('Build My Own Version')}", callback_data="xray_rebuild", style="success")]]
             )
             await status.edit_text(report, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
         except Exception as e:
@@ -1060,8 +1337,18 @@ async def cb_media_action(cb: CallbackQuery, bot: Bot):
         await status.delete()
     except Exception as e:
         await send_log(bot, f"<b>#MEDIA_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
-        msg = str(e) if isinstance(e, RuntimeError) and "50 MB" in str(e) else "Could not fetch this link right now (private or blocked). Try another public Reel/YouTube link."
-        await status.edit_text(msg)
+        err_kb = None
+        if any(h in url.lower() for h in ("instagram.com", "instagr.am")):
+            try:
+                info = await get_reel_stream_info(url)
+                if info.get("embed_url"):
+                    err_kb = InlineKeyboardMarkup(
+                        inline_keyboard=[[StyledButton(text=f"🌐 {stylize('Watch No-Login Embed')}", url=info["embed_url"], style="primary")]]
+                    )
+            except Exception:
+                pass
+        msg = str(e) if isinstance(e, RuntimeError) and "50 MB" in str(e) else "Could not download directly (private or rate-limited). Try the No-Login Embed button below or another public Reel link."
+        await status.edit_text(msg, reply_markup=err_kb)
 
 
 @router.message(Command("img"))
@@ -1073,6 +1360,200 @@ async def cmd_img(message: Message, bot: Bot):
     user = await guard_access(message, "img")
     if user:
         await _exec_feature(message, bot, user, "img", arg)
+
+
+@router.message(Command("edit"))
+async def cmd_edit(message: Message, bot: Bot):
+    arg = (message.text or "").partition(" ")[2].strip()
+    photo_id = None
+    if message.reply_to_message and message.reply_to_message.photo:
+        photo_id = message.reply_to_message.photo[-1].file_id
+    elif message.photo:
+        photo_id = message.photo[-1].file_id
+    if not photo_id:
+        await message.answer(
+            f"<b>✨ {BRAND} {stylize('FLUX.2 Photo Editor')}</b>\n"
+            f"{DIV}\n"
+            f"Reply to any photo with <code>/edit anime style, neon Tokyo rain</code>\n"
+            f"Or send a photo with caption like <i>'isko anime bana de'</i>!",
+            parse_mode="HTML",
+        )
+        return
+    user = await guard_access(message, "edit")
+    if user:
+        await _run_flux2_edit(message, bot, user, photo_id, arg or "enhance into cinematic studio portrait")
+
+
+@router.message(Command("reel"))
+async def cmd_reel(message: Message, bot: Bot):
+    url = (message.text or "").partition(" ")[2].strip()
+    if not url or not url.startswith("http"):
+        await message.answer(
+            f"<b>🎬 {BRAND} {stylize('No-Login Insta Reel Player')}</b>\n"
+            f"{DIV}\n"
+            f"Paste any Instagram Reel link directly in chat or use:\n"
+            f"<code>/reel https://www.instagram.com/reel/...</code>\n\n"
+            f"<i>Zero Instagram login required!</i>",
+            parse_mode="HTML",
+        )
+        return
+    user = await guard_access(message, "media")
+    if not user:
+        return
+    uid = user["user_id"]
+    await bot.send_chat_action(message.chat.id, "upload_video")
+    status = await message.answer("🎬 Fetching Reel without Instagram login...")
+    try:
+        data, fname, title = await download_social_media(url, audio_only=False)
+        await charge_credits(bot, user, "media", url[:100])
+        PENDING_MEDIA_LINKS[uid] = url
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[StyledButton(text=f"🎵 {stylize('Extract MP3 Audio')}", callback_data="media_act:audio", style="primary")]]
+        )
+        await message.answer_video(
+            BufferedInputFile(data, filename=fname),
+            caption=f"<b>▶️ {BRAND} {stylize('No-Login Reel')}</b> — {esc(title)}",
+            parse_mode="HTML",
+            supports_streaming=True,
+            reply_markup=kb,
+        )
+        await status.delete()
+    except Exception as e:
+        await send_log(bot, f"<b>#REEL_CMD_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+        err_kb = None
+        try:
+            info = await get_reel_stream_info(url)
+            if info.get("embed_url"):
+                err_kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[StyledButton(text=f"🌐 {stylize('Watch No-Login Embed')}", url=info["embed_url"], style="primary")]]
+                )
+        except Exception:
+            pass
+        await status.edit_text("Could not download directly (private or blocked). Try the No-Login Embed button below!", reply_markup=err_kb)
+
+
+@router.message(Command("reels"))
+async def cmd_reels(message: Message, bot: Bot):
+    topic = (message.text or "").partition(" ")[2].strip() or "trending"
+    user = await guard_access(message, "reels")
+    if user:
+        await _exec_feature(message, bot, user, "reels", topic)
+
+
+@router.callback_query(F.data == "reels_next")
+async def cb_reels_next(cb: CallbackQuery, bot: Bot):
+    uid = cb.from_user.id
+    await cb.answer("Loading next reel...")
+    user = await db.get_user(uid)
+    if not user:
+        return
+    await _play_reel_from_queue(cb.message, bot, user, uid)
+
+
+@router.callback_query(F.data == "reels_audio")
+async def cb_reels_audio(cb: CallbackQuery, bot: Bot):
+    uid = cb.from_user.id
+    q = _REELS_QUEUE.get(uid)
+    cur_url = q.get("current_url") if q else None
+    if not cur_url:
+        await cb.answer("Reel expired. Run /reels again.", show_alert=True)
+        return
+    await cb.answer("Extracting MP3 audio...")
+    user = await db.get_user(uid)
+    if not user:
+        return
+    status = await cb.message.answer("🎵 Extracting Reel audio...")
+    try:
+        data, fname, title = await download_social_media(cur_url, audio_only=True)
+        await cb.message.answer_audio(
+            BufferedInputFile(data, filename=fname),
+            title=title,
+            caption=f"<b>🎵 {BRAND} {stylize('Reel Audio')}</b> — {esc(title)}",
+            parse_mode="HTML",
+        )
+        await status.delete()
+    except Exception as e:
+        await send_log(bot, f"<b>#REELS_AUDIO_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
+        await status.edit_text("Could not extract audio for this reel.")
+
+
+@router.callback_query(F.data.startswith("img_restyle:"))
+async def cb_img_restyle(cb: CallbackQuery, bot: Bot):
+    uid = cb.from_user.id
+    style_key = cb.data.split(":", 1)[1]
+    ctx = _LAST_PHOTO_CTX.get(uid)
+    photo_id = None
+    if cb.message and cb.message.photo:
+        photo_id = cb.message.photo[-1].file_id
+    elif ctx:
+        photo_id = ctx.get("file_id")
+    if not photo_id:
+        await cb.answer("Photo expired. Send a new photo!", show_alert=True)
+        return
+    style_prompts = {
+        "anime": "transform into ultra-crisp high-budget MAPPA 2D anime illustration style, vibrant lighting, sharp lineart",
+        "cyberpunk": "transform into cinematic neon cyberpunk night scene, glowing cyan and magenta rim lighting, futuristic rain reflections",
+        "ghibli": "transform into warm hand-painted Studio Ghibli anime film frame, soft golden sunlight, lush painterly details",
+    }
+    prompt = style_prompts.get(style_key, f"transform into {style_key} style")
+    await cb.answer(f"Applying {style_key.title()} style...")
+    user = await db.get_user(uid)
+    if user:
+        await _run_flux2_edit(cb.message, bot, user, photo_id, prompt)
+
+
+@router.callback_query(F.data == "img_regen")
+async def cb_img_regen(cb: CallbackQuery, bot: Bot):
+    uid = cb.from_user.id
+    ctx = _LAST_PHOTO_CTX.get(uid)
+    if not ctx or not ctx.get("prompt"):
+        await cb.answer("Prompt expired. Use /img again.", show_alert=True)
+        return
+    await cb.answer("Regenerating fresh HD variation...")
+    user = await db.get_user(uid)
+    if user:
+        await _exec_feature(cb.message, bot, user, "img", ctx["prompt"])
+
+
+@router.inline_query()
+async def on_inline_query(inline_query: InlineQuery):
+    """Inline Mode: Type @Azaiaibot <question> in ANY Telegram chat for instant AI answers!"""
+    q = (inline_query.query or "").strip()
+    uid = inline_query.from_user.id
+    if len(q) < 2:
+        results = [
+            InlineQueryResultArticle(
+                id="azai_help",
+                title="⚡ Ask AZAI anything inline...",
+                description="Type a question after @Azaiaibot (e.g. @Azaiaibot python decorator explain kar)",
+                input_message_content=InputTextMessageContent(
+                    message_text=f"<b>⚡ {BRAND} v{Config.APP_VERSION}</b> — Type <code>@Azaiaibot &lt;question&gt;</code> in any chat!",
+                    parse_mode="HTML",
+                ),
+            )
+        ]
+        await inline_query.answer(results, cache_time=10, is_personal=True)
+        return
+    try:
+        reply, _ = await asyncio.wait_for(
+            generate_reply([{"role": "user", "content": q}], is_owner=is_owner(uid)),
+            timeout=12.0,
+        )
+        short_desc = reply.replace("\n", " ")[:120]
+        results = [
+            InlineQueryResultArticle(
+                id=f"azai_{abs(hash(q)) % 100000}",
+                title=f"⚡ AZAI Answer: {q[:45]}",
+                description=short_desc,
+                input_message_content=InputTextMessageContent(
+                    message_text=f"<b>Q:</b> {esc(q[:200])}\n\n{esc(reply[:3600])}",
+                    parse_mode="HTML",
+                ),
+            )
+        ]
+        await inline_query.answer(results, cache_time=15, is_personal=True)
+    except Exception:
+        await inline_query.answer([], cache_time=2)
 
 
 @router.message(Command("search"))
@@ -1171,7 +1652,7 @@ async def _build_owner_dashboard() -> tuple[str, InlineKeyboardMarkup]:
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text=f"🩺 {stylize('Live Health')}", callback_data="owner_dash:diag"),
+                StyledButton(text=f"🩺 {stylize('Live Health')}", callback_data="owner_dash:diag", style="primary"),
                 InlineKeyboardButton(text=f"👥 {stylize('Users List')}", callback_data="owner_dash:users:1"),
             ],
             [
@@ -1180,11 +1661,11 @@ async def _build_owner_dashboard() -> tuple[str, InlineKeyboardMarkup]:
             ],
             [
                 InlineKeyboardButton(text=f"⬅️ {stylize('Prev')}", callback_data="owner_dash:cmds"),
-                InlineKeyboardButton(text=f"🔄 {stylize('Refresh')}", callback_data="owner_dash:main"),
+                StyledButton(text=f"🔄 {stylize('Refresh')}", callback_data="owner_dash:main", style="primary"),
                 InlineKeyboardButton(text=f"{stylize('Next')} ➡️", callback_data="owner_dash:diag"),
             ],
             [
-                InlineKeyboardButton(text=f"❌ {stylize('Close')}", callback_data="owner_dash:close"),
+                StyledButton(text=f"❌ {stylize('Close')}", callback_data="owner_dash:close", style="danger"),
             ],
         ]
     )
@@ -1460,9 +1941,15 @@ async def on_callback(query: CallbackQuery, bot: Bot):
             return
         if data == "confirm_action:auto":
             await db.update_user(uid, {"action_mode": "auto"})
-            await _exec_feature(pending["message"], bot, user, pending["feature"], pending["arg"])
+            if pending["feature"] == "chain":
+                await _exec_chain(pending["message"], bot, user, pending.get("steps") or [], pending["arg"])
+            else:
+                await _exec_feature(pending["message"], bot, user, pending["feature"], pending["arg"])
         elif data == "confirm_action:yes":
-            await _exec_feature(pending["message"], bot, user, pending["feature"], pending["arg"])
+            if pending["feature"] == "chain":
+                await _exec_chain(pending["message"], bot, user, pending.get("steps") or [], pending["arg"])
+            else:
+                await _exec_feature(pending["message"], bot, user, pending["feature"], pending["arg"])
         else:
             # User chose "Just Chat" — answer normally without running the tool
             orig_msg = pending["message"]
@@ -1521,10 +2008,10 @@ async def on_callback(query: CallbackQuery, bot: Bot):
                 rows.append(extra_row)
             rows.append([
                 InlineKeyboardButton(text=f"⬅️ {stylize('Prev')}", callback_data=prev_cb),
-                InlineKeyboardButton(text=f"🏠 {stylize('Home')}", callback_data="owner_dash:main"),
+                StyledButton(text=f"🏠 {stylize('Home')}", callback_data="owner_dash:main", style="primary"),
                 InlineKeyboardButton(text=f"{stylize('Next')} ➡️", callback_data=next_cb),
             ])
-            rows.append([InlineKeyboardButton(text=f"❌ {stylize('Close')}", callback_data="owner_dash:close")])
+            rows.append([StyledButton(text=f"❌ {stylize('Close')}", callback_data="owner_dash:close", style="danger")])
             return InlineKeyboardMarkup(inline_keyboard=rows)
 
         try:
@@ -1548,7 +2035,7 @@ async def on_callback(query: CallbackQuery, bot: Bot):
                 kb = _nav_kb(
                     "owner_dash:main",
                     "owner_dash:users:1",
-                    extra_row=[InlineKeyboardButton(text=f"🔄 {stylize('Re-Test APIs')}", callback_data="owner_dash:diag")],
+                    extra_row=[StyledButton(text=f"🔄 {stylize('Re-Test APIs')}", callback_data="owner_dash:diag", style="primary")],
                 )
                 await query.message.edit_text(
                     f"<b>🩺 {BRAND} {stylize('Live System Health')}</b>  <code>[2/5]</code>\n"
@@ -1709,11 +2196,11 @@ async def on_photo(message: Message, bot: Bot):
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
-                    InlineKeyboardButton(text=f"✅ {stylize('Mini')}", callback_data=f"upi_approve:{uid}:mini"),
-                    InlineKeyboardButton(text=f"✅ {stylize('Pro')}", callback_data=f"upi_approve:{uid}:pro"),
-                    InlineKeyboardButton(text=f"✅ {stylize('Max')}", callback_data=f"upi_approve:{uid}:max"),
+                    StyledButton(text=f"✅ {stylize('Mini')}", callback_data=f"upi_approve:{uid}:mini", style="success"),
+                    StyledButton(text=f"✅ {stylize('Pro')}", callback_data=f"upi_approve:{uid}:pro", style="success"),
+                    StyledButton(text=f"✅ {stylize('Max')}", callback_data=f"upi_approve:{uid}:max", style="success"),
                 ],
-                [InlineKeyboardButton(text=f"❌ {stylize('Reject')}", callback_data=f"upi_reject:{uid}")],
+                [StyledButton(text=f"❌ {stylize('Reject')}", callback_data=f"upi_reject:{uid}", style="danger")],
             ]
         )
         if Config.OWNER_ID:
@@ -1733,10 +2220,17 @@ async def on_photo(message: Message, bot: Bot):
         await message.answer("Payment proof submitted! You will be notified as soon as the owner approves it.")
         return
 
+    caption_txt = (message.caption or "").strip()
+    if caption_txt and _is_photo_edit_request(caption_txt):
+        user = await guard_access(message, "edit")
+        if user:
+            await _run_flux2_edit(message, bot, user, message.photo[-1].file_id, caption_txt)
+        return
+
     user = await guard_access(message, "vision")
     if not user:
         return
-    prompt = message.caption or "Analyze this image clearly and helpfully."
+    prompt = caption_txt or "Analyze this image clearly and helpfully."
     status = await message.answer("Analyzing image...")
     try:
         file = await bot.get_file(message.photo[-1].file_id)
@@ -1811,13 +2305,13 @@ async def _run_site_build(target_msg: Message, bot: Bot, user: dict, idea: str, 
         if Config.BASE_URL.startswith("https://"):
             live_url = f"{Config.BASE_URL}/s/{slug}"
             live_line = f"\n🌐 <b>Live URL:</b> {live_url}"
-            rows.append([InlineKeyboardButton(text=f"🌐 {stylize('Open Live Site')}", web_app=WebAppInfo(url=live_url))])
+            rows.append([StyledButton(text=f"🌐 {stylize('Open Live Site')}", web_app=WebAppInfo(url=live_url), style="primary")])
         elif Config.BASE_URL:
             live_url = f"{Config.BASE_URL}/s/{slug}"
             live_line = f"\n🌐 <b>Local URL:</b> <code>{live_url}</code>"
         rows.append([
             InlineKeyboardButton(text=f"📂 {stylize('My Sites')}", callback_data="open_mysites"),
-            InlineKeyboardButton(text=f"🗑️ {stylize('Delete')}", callback_data=f"delsite:{slug}"),
+            StyledButton(text=f"🗑️ {stylize('Delete')}", callback_data=f"delsite:{slug}", style="danger"),
         ])
         kb = InlineKeyboardMarkup(inline_keyboard=rows)
         safe_fn = "".join(ch if ch.isalnum() else "_" for ch in title[:28]).strip("_") or "azai_site"
@@ -1870,8 +2364,8 @@ async def _send_mysites(target_msg: Message, uid: int):
         lines.append(f"{i}. <b>{title}</b> — <code>/s/{slug}</code> ({views} views)")
         btn_row = []
         if Config.BASE_URL.startswith("https://"):
-            btn_row.append(InlineKeyboardButton(text=f"🌐 {i}. Open", web_app=WebAppInfo(url=f"{Config.BASE_URL}/s/{slug}")))
-        btn_row.append(InlineKeyboardButton(text=f"🗑️ Delete #{i}", callback_data=f"delsite:{slug}"))
+            btn_row.append(StyledButton(text=f"🌐 {i}. Open", web_app=WebAppInfo(url=f"{Config.BASE_URL}/s/{slug}"), style="primary"))
+        btn_row.append(StyledButton(text=f"🗑️ Delete #{i}", callback_data=f"delsite:{slug}", style="danger"))
         rows.append(btn_row)
     await target_msg.answer("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
@@ -1935,7 +2429,7 @@ async def cmd_xray(message: Message, bot: Bot):
         )
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text=f"⚡ {stylize('Build My Own Version')}", callback_data="xray_rebuild")]
+                [StyledButton(text=f"⚡ {stylize('Build My Own Version')}", callback_data="xray_rebuild", style="success")]
             ]
         )
         await status.edit_text(report, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
@@ -2758,11 +3252,11 @@ async def on_text(message: Message, bot: Bot):
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
-                    InlineKeyboardButton(text=f"✅ {stylize('Mini')}", callback_data=f"upi_approve:{uid}:mini"),
-                    InlineKeyboardButton(text=f"✅ {stylize('Pro')}", callback_data=f"upi_approve:{uid}:pro"),
-                    InlineKeyboardButton(text=f"✅ {stylize('Max')}", callback_data=f"upi_approve:{uid}:max"),
+                    StyledButton(text=f"✅ {stylize('Mini')}", callback_data=f"upi_approve:{uid}:mini", style="success"),
+                    StyledButton(text=f"✅ {stylize('Pro')}", callback_data=f"upi_approve:{uid}:pro", style="success"),
+                    StyledButton(text=f"✅ {stylize('Max')}", callback_data=f"upi_approve:{uid}:max", style="success"),
                 ],
-                [InlineKeyboardButton(text=f"❌ {stylize('Reject')}", callback_data=f"upi_reject:{uid}")],
+                [StyledButton(text=f"❌ {stylize('Reject')}", callback_data=f"upi_reject:{uid}", style="danger")],
             ]
         )
         if Config.OWNER_ID:
@@ -2807,7 +3301,7 @@ async def on_text(message: Message, bot: Bot):
         if Config.REQUIRE_FINGERPRINT and Config.BASE_URL:
             verify_url = f"{Config.BASE_URL}/verify/{token}"
             kb = InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text=f"🔐 {stylize('Step 1: 1-Tap Device Verify')}", url=verify_url)]]
+                inline_keyboard=[[StyledButton(text=f"🔐 {stylize('Step 1: 1-Tap Device Verify')}", url=verify_url, style="success")]]
             )
             await message.answer(
                 f"<b>📩 {stylize('OTP Sent')}</b>\n"
@@ -2843,7 +3337,7 @@ async def on_text(message: Message, bot: Bot):
         if Config.REQUIRE_FINGERPRINT and Config.BASE_URL and not session.get("device_verified"):
             verify_url = f"{Config.BASE_URL}/verify/{session['token']}"
             kb = InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text=f"🔐 {stylize('Complete 1-Tap Device Verify')}", url=verify_url)]]
+                inline_keyboard=[[StyledButton(text=f"🔐 {stylize('Complete 1-Tap Device Verify')}", url=verify_url, style="success")]]
             )
             await message.answer(
                 "Please tap the Device Verify button first, then send your 6-digit OTP.",
@@ -2887,9 +3381,17 @@ async def on_text(message: Message, bot: Bot):
         await send_log(bot, f"<b>#VERIFIED</b> | User <code>{uid}</code> verified ({session['email']})")
         return
 
+    # Reply-to-Photo FLUX.2 Natural Editing ("azai isko anime bana de" / "background change kar")
+    if message.reply_to_message and message.reply_to_message.photo and _is_photo_edit_request(text):
+        user = await guard_access(message, "edit")
+        if user:
+            await _run_flux2_edit(message, bot, user, message.reply_to_message.photo[-1].file_id, text)
+        return
+
     intent_data = await detect_natural_intent(text)
     feature = intent_data["intent"]
     arg = intent_data["arg"]
+    chain_steps = intent_data.get("steps") or []
 
     user = await guard_access(message, feature)
     if not user:
@@ -2908,6 +3410,8 @@ async def on_text(message: Message, bot: Bot):
                 "search": ("🔍", "Live Web Search"),
                 "repo": ("💻", "GitHub Repo Inspector"),
                 "remind": ("⏰", "Smart Reminder"),
+                "reels": ("🎬", "No-Login Reels Feed"),
+                "chain": ("⚡", f"Multi-Step Chain ({' → '.join(s.upper() for s in chain_steps)})"),
             }
             icon, title_lbl = _FEATURE_META.get(feature, ("⚡", feature.upper()))
             cost = Config.CREDIT_COSTS.get(feature, 10)
@@ -2915,18 +3419,19 @@ async def on_text(message: Message, bot: Bot):
             PENDING_CONFIRM[uid] = {
                 "feature": feature,
                 "arg": arg,
+                "steps": chain_steps,
                 "raw_text": text,
                 "message": message,
             }
             kb = InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
-                        InlineKeyboardButton(text=f"✅ {stylize('Yes, Run It')}", callback_data="confirm_action:yes"),
-                        InlineKeyboardButton(text=f"💬 {stylize('Just Chat')}", callback_data="confirm_action:chat"),
+                        StyledButton(text=f"✅ {stylize('Yes, Run It')}", callback_data="confirm_action:yes", style="success"),
+                        StyledButton(text=f"💬 {stylize('Just Chat')}", callback_data="confirm_action:chat", style="primary"),
                     ],
                     [
-                        InlineKeyboardButton(text=f"⚡ {stylize('Auto Mode')}", callback_data="confirm_action:auto"),
-                        InlineKeyboardButton(text=f"❌ {stylize('Cancel')}", callback_data="confirm_action:no"),
+                        StyledButton(text=f"⚡ {stylize('Auto Mode')}", callback_data="confirm_action:auto", style="success"),
+                        StyledButton(text=f"❌ {stylize('Cancel')}", callback_data="confirm_action:no", style="danger"),
                     ],
                 ]
             )
@@ -2941,27 +3446,61 @@ async def on_text(message: Message, bot: Bot):
                 reply_markup=kb,
             )
             return
-        await _exec_feature(message, bot, user, feature, arg)
+        if feature == "chain":
+            await _exec_chain(message, bot, user, chain_steps, arg)
+        else:
+            await _exec_feature(message, bot, user, feature, arg)
         return
 
+    # Silent Auto-Memory Extraction (remembers user name, goals, preferences automatically)
+    try:
+        auto_fact = _auto_extract_memory(text)
+        if auto_fact:
+            existing_facts = user.get("facts") or []
+            if not any(auto_fact.lower() in f.lower() for f in existing_facts):
+                await db.add_fact(uid, auto_fact)
+    except Exception:
+        pass
+
     await bot.send_chat_action(message.chat.id, "typing")
+    import time as _time
+    reply_fn = message.reply if message.chat.type in ("group", "supergroup") else message.answer
+    live_msg = await reply_fn("⚡ ...")
     try:
         history = await db.get_history(uid, limit=10)
         history.append({"role": "user", "content": text})
-        reply, _ = await generate_reply(
+        reply = ""
+        last_edit = 0.0
+        async for partial in generate_reply_stream(
             history,
             is_owner=is_owner(uid),
             user_memory=user.get("facts") or [],
             preferred_lang=user.get("preferred_lang") or "hinglish",
             custom_instructions=user.get("custom_instructions") or "",
-        )
+        ):
+            reply = partial
+            now_t = _time.monotonic()
+            if len(reply) >= 24 and len(reply) < 3800 and (now_t - last_edit) >= 0.55:
+                try:
+                    await live_msg.edit_text(reply + " ▍")
+                    last_edit = now_t
+                except Exception:
+                    pass
+        if not reply.strip():
+            raise AIUnavailableError("AI servers are currently busy. Please try again in a moment.")
         await db.append_history(uid, "user", text)
         await db.append_history(uid, "assistant", reply)
         await charge_credits(bot, user, "chat", text)
-        await send_long_text(message, reply)
+        await edit_or_send_long(live_msg, reply)
     except AIUnavailableError as e:
         await send_log(bot, f"<b>#AI_ERROR</b> | User <code>{uid}</code>\n<code>{e.debug_msg}</code>")
-        await message.answer(e.user_msg)
+        try:
+            await live_msg.edit_text(e.user_msg)
+        except Exception:
+            await message.answer(e.user_msg)
     except Exception as e:
         await send_log(bot, f"<b>#AI_ERROR</b> | User <code>{uid}</code>\n<code>{_safe_err(e)}</code>")
-        await message.answer("AI servers are currently busy. Please try again in a moment.")
+        try:
+            await live_msg.edit_text("AI servers are currently busy. Please try again in a moment.")
+        except Exception:
+            await message.answer("AI servers are currently busy. Please try again in a moment.")
