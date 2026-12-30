@@ -293,6 +293,96 @@ async def generate_image(prompt: str) -> bytes:
     raise RuntimeError("Image servers are temporarily busy. Please try again in a moment.")
 
 
+def _prep_ref_image_jpeg(img_bytes: bytes, max_side: int = 1024) -> bytes:
+    """Normalizes input photo to RGB JPEG <= 1024px for fast FLUX.2 editing."""
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        w, h = im.size
+        if max(w, h) > max_side:
+            im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        im.save(out, format="JPEG", quality=92)
+        return out.getvalue()
+    except Exception:
+        return img_bytes
+
+
+async def _enhance_edit_prompt(raw_prompt: str) -> str:
+    """Converts Hinglish/short photo edit instructions into a crisp FLUX.2 edit prompt."""
+    raw = raw_prompt.strip()
+    try:
+        sys_msg = (
+            "Rewrite this photo editing request (may be Roman Hinglish, Hindi, or short English) "
+            "into ONE clear, vivid English image-editing instruction (max 55 words) for FLUX.2 image-to-image editing. "
+            "Preserve the person/subject's core identity, pose, and framing from input image 0 unless asked to change them. "
+            "For anime/Ghibli/cyberpunk/cartoon edits, explicitly specify the exact art style, lighting, and clean details. "
+            "Strip filler command words like 'isko ... bana de' or 'edit this photo'. "
+            "Return ONLY the final English edit prompt with zero quotes or extra commentary."
+        )
+        enhanced, _ = await generate_reply(
+            [{"role": "user", "content": f"{sys_msg}\n\nEdit Request: {raw}"}],
+            is_owner=False,
+        )
+        cleaned = enhanced.strip().strip('"').strip("'")
+        if 4 <= len(cleaned) <= 450:
+            return cleaned
+    except Exception:
+        pass
+    return raw
+
+
+async def edit_image_flux2(
+    image_bytes: bytes,
+    prompt: str,
+    extra_images: Optional[list[bytes]] = None,
+) -> bytes:
+    """
+    FLUX.2 Multi-Reference Photo Editor & Photo-to-Anime Engine via Cloudflare Workers AI.
+    Supports up to 4 reference images (input_image_0 .. input_image_3).
+    """
+    if not (Config.CLOUDFLARE_ACCOUNT_ID and Config.CLOUDFLARE_API_TOKEN):
+        raise RuntimeError("Cloudflare FLUX.2 is not configured yet.")
+
+    import base64 as _b64
+
+    clean_prompt = await _enhance_edit_prompt(prompt)
+    refs = [_prep_ref_image_jpeg(image_bytes)]
+    if extra_images:
+        for extra in extra_images[:3]:
+            if extra:
+                refs.append(_prep_ref_image_jpeg(extra))
+
+    cf_headers = {"Authorization": f"Bearer {Config.CLOUDFLARE_API_TOKEN}"}
+    cf_base = f"https://api.cloudflare.com/client/v4/accounts/{Config.CLOUDFLARE_ACCOUNT_ID}/ai/run"
+    cf_edit_models = [
+        ("@cf/black-forest-labs/flux-2-dev", {"prompt": clean_prompt, "steps": "20", "width": "1024", "height": "1024"}),
+        ("@cf/black-forest-labs/flux-2-klein-9b", {"prompt": clean_prompt, "width": "1024", "height": "1024"}),
+    ]
+
+    async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
+        for cf_model, fields in cf_edit_models:
+            try:
+                files = [(k, (None, str(v))) for k, v in fields.items()]
+                for idx, ref_bytes in enumerate(refs):
+                    files.append((f"input_image_{idx}", (f"ref_{idx}.jpg", ref_bytes, "image/jpeg")))
+                r = await client.post(f"{cf_base}/{cf_model}", headers=cf_headers, files=files)
+                if r.status_code == 200:
+                    ct = r.headers.get("content-type", "")
+                    if ct.startswith("image") and len(r.content) > 3000:
+                        return r.content
+                    data = r.json()
+                    b64_img = (data.get("result") or {}).get("image")
+                    if b64_img:
+                        raw_img = _b64.b64decode(b64_img)
+                        if len(raw_img) > 3000:
+                            return raw_img
+            except Exception:
+                continue
+
+    raise RuntimeError("FLUX.2 Photo Editor is temporarily busy. Please try again in a moment.")
+
+
 # ---------------- 2. AI Video Generation (fal.ai / HF InferenceClient) ----------------
 def _hf_video_sync(clean_prompt: str) -> bytes:
     from huggingface_hub import InferenceClient
@@ -996,7 +1086,256 @@ async def _resolve_share_url(url: str) -> str:
     return u
 
 
-async def download_social_media(url: str, audio_only: bool = False) -> tuple[bytes, str, str]:
-    """Downloads an Instagram Reel/Post or YouTube Video/Short for direct in-chat playback."""
+def _extract_ig_shortcode(url: str) -> Optional[str]:
+    m = re.search(r"(?:instagram\.com|instagr\.am)/(?:reel|reels|p|tv)/([A-Za-z0-9_-]{5,})", url, flags=re.IGNORECASE)
+    return m.group(1) if m else None
+
+
+async def _convert_mp4_to_mp3(video_bytes: bytes) -> bytes:
+    """Converts downloaded MP4 video bytes into clean MP3 audio via ffmpeg."""
+    import os
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        in_p = os.path.join(tmpdir, "in.mp4")
+        out_p = os.path.join(tmpdir, "out.mp3")
+        with open(in_p, "wb") as fh:
+            fh.write(video_bytes)
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", in_p, "-vn", "-ab", "128k", "-f", "mp3", out_p,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.wait(), timeout=30)
+        if os.path.exists(out_p) and os.path.getsize(out_p) > 2000:
+            with open(out_p, "rb") as fh:
+                return fh.read()
+    raise RuntimeError("Audio extraction failed.")
+
+
+async def get_reel_stream_info(url: str) -> dict:
+    """
+    No-Login Instagram Reel Extractor (Multi-Tier):
+    1) Public Embed Page (/embed/captioned/)
+    2) Public Mirror OG-Video (ddinstagram / kkinstagram / vxinstagram)
+    3) Public Instagram Web GraphQL
+    4) yt-dlp Direct URL Extraction
+    Returns: {"video_url": str, "title": str, "shortcode": str, "embed_url": str}
+    """
     clean_url = await _resolve_share_url(url)
+    shortcode = _extract_ig_shortcode(clean_url) or ""
+    embed_url = f"https://www.instagram.com/reel/{shortcode}/embed/" if shortcode else clean_url
+    desktop_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    )
+    tg_ua = "TelegramBot (like TwitterBot)"
+
+    async with httpx.AsyncClient(timeout=18, follow_redirects=True) as client:
+        # Tier 1: Instagram Public Embed Page (zero login required)
+        if shortcode:
+            for path_type in ("reel", "p"):
+                try:
+                    r = await client.get(
+                        f"https://www.instagram.com/{path_type}/{shortcode}/embed/captioned/",
+                        headers={"User-Agent": desktop_ua, "Accept-Language": "en-US,en;q=0.9"},
+                    )
+                    if r.status_code == 200 and r.text:
+                        body = r.text
+                        # Look for escaped or raw video_url in embed JSON
+                        vm = re.search(r'"video_url"\s*:\s*"([^"]+)"', body)
+                        if not vm:
+                            vm = re.search(r'\\"video_url\\"\s*:\s*\\"([^\\"]+)\\"', body)
+                        if not vm:
+                            vm = re.search(r'<video[^>]+src="([^"]+)"', body)
+                        if vm:
+                            vurl = (
+                                vm.group(1)
+                                .replace("\\u0026", "&")
+                                .replace("\u0026", "&")
+                                .replace("\/", "/")
+                                .replace("&amp;", "&")
+                            )
+                            if vurl.startswith("http"):
+                                tm = re.search(r'<div class="Caption"[^>]*>(.*?)</div>', body, flags=re.S)
+                                title = re.sub(r"<[^>]+>", " ", tm.group(1)).strip()[:80] if tm else f"Instagram Reel ({shortcode})"
+                                return {
+                                    "video_url": vurl,
+                                    "title": html.unescape(title) or f"Instagram Reel ({shortcode})",
+                                    "shortcode": shortcode,
+                                    "embed_url": embed_url,
+                                }
+                except Exception:
+                    continue
+
+        # Tier 2: Public Embed Mirrors (ddinstagram / kkinstagram / vxinstagram -> TelegramBot OG video)
+        if shortcode:
+            for mirror_host in ("www.kkinstagram.com", "d.ddinstagram.com", "www.vxinstagram.com"):
+                try:
+                    r = await client.get(
+                        f"https://{mirror_host}/reel/{shortcode}/",
+                        headers={"User-Agent": tg_ua, "Accept": "text/html,application/xhtml+xml"},
+                    )
+                    if r.status_code == 200:
+                        ct = r.headers.get("content-type", "").lower()
+                        if "video" in ct:
+                            return {
+                                "video_url": str(r.url),
+                                "title": f"Instagram Reel ({shortcode})",
+                                "shortcode": shortcode,
+                                "embed_url": embed_url,
+                            }
+                        og_v = re.search(r'<meta[^>]+property="og:video(?::secure_url)?"[^>]+content="([^"]+)"', r.text)
+                        if og_v:
+                            vurl = html.unescape(og_v.group(1))
+                            if vurl.startswith("/"):
+                                vurl = f"https://{mirror_host}{vurl}"
+                            og_t = re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', r.text)
+                            title = html.unescape(og_t.group(1))[:80] if og_t else f"Instagram Reel ({shortcode})"
+                            return {
+                                "video_url": vurl,
+                                "title": title,
+                                "shortcode": shortcode,
+                                "embed_url": embed_url,
+                            }
+                except Exception:
+                    continue
+
+        # Tier 3: Instagram Public GraphQL Web API (anonymous x-ig-app-id)
+        if shortcode:
+            try:
+                gql_vars = json.dumps({"shortcode": shortcode})
+                r = await client.get(
+                    "https://www.instagram.com/graphql/query/",
+                    params={"doc_id": "10015901848480474", "variables": gql_vars},
+                    headers={
+                        "User-Agent": desktop_ua,
+                        "x-ig-app-id": "936619743392459",
+                        "Referer": f"https://www.instagram.com/reel/{shortcode}/",
+                    },
+                )
+                if r.status_code == 200:
+                    jdata = r.json() or {}
+                    media = (jdata.get("data") or {}).get("xdt_shortcode_media") or {}
+                    vurl = media.get("video_url")
+                    if vurl:
+                        owner_u = ((media.get("owner") or {}).get("username") or "").strip()
+                        title = f"@{owner_u} — Reel" if owner_u else f"Instagram Reel ({shortcode})"
+                        return {
+                            "video_url": vurl,
+                            "title": title[:80],
+                            "shortcode": shortcode,
+                            "embed_url": embed_url,
+                        }
+            except Exception:
+                pass
+
+    # Tier 4: yt-dlp direct URL extraction fallback
+    def _ytdlp_info_sync(target_u: str) -> dict:
+        import yt_dlp
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "format": "best[ext=mp4]/best",
+            "skip_download": True,
+            "http_headers": {"User-Agent": desktop_ua},
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target_u, download=False)
+            return {
+                "video_url": info.get("url") or "",
+                "title": (info.get("title") or "AZAI Reel")[:80],
+                "shortcode": shortcode,
+                "embed_url": embed_url,
+            }
+
+    try:
+        info = await asyncio.to_thread(_ytdlp_info_sync, clean_url)
+        if info.get("video_url"):
+            return info
+    except Exception:
+        pass
+
+    return {"video_url": "", "title": f"Instagram Reel ({shortcode})" if shortcode else "Reel", "shortcode": shortcode, "embed_url": embed_url}
+
+
+async def download_social_media(url: str, audio_only: bool = False) -> tuple[bytes, str, str]:
+    """
+    Downloads an Instagram Reel/Post (ZERO Instagram login required!) or YouTube Video/Short
+    for direct in-chat playback.
+    """
+    clean_url = await _resolve_share_url(url)
+    is_insta = any(h in clean_url.lower() for h in ("instagram.com", "instagr.am"))
+
+    # For Instagram: try No-Login Multi-Tier Extractor first before yt-dlp
+    if is_insta:
+        try:
+            info = await get_reel_stream_info(clean_url)
+            vurl = info.get("video_url") or ""
+            title = info.get("title") or "Instagram Reel"
+            if vurl.startswith("http"):
+                async with httpx.AsyncClient(timeout=45, follow_redirects=True) as client:
+                    vr = await client.get(
+                        vurl,
+                        headers={
+                            "User-Agent": (
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                            ),
+                            "Referer": "https://www.instagram.com/",
+                        },
+                    )
+                    if vr.status_code == 200 and len(vr.content) > 15000:
+                        if len(vr.content) > 49 * 1024 * 1024:
+                            raise RuntimeError("Video exceeds Telegram 50 MB limit. Try Audio (MP3) instead.")
+                        if audio_only:
+                            mp3 = await _convert_mp4_to_mp3(vr.content)
+                            return mp3, "azai_reel_audio.mp3", title
+                        return vr.content, "azai_reel.mp4", title
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
+
+    # Standard yt-dlp path (YouTube, Shorts, and IG fallback)
     return await asyncio.to_thread(_ytdlp_download_sync, clean_url, audio_only)
+
+
+# ---------------- 10. No-Login Reels / Shorts Discovery Feed (/reels <topic>) ----------------
+def _search_reels_sync(topic: str, limit: int = 8) -> list[dict]:
+    import yt_dlp
+
+    q = f"{topic.strip()} #shorts" if topic.strip() and topic.strip().lower() != "trending" else "trending viral reels shorts india"
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "skip_download": True,
+        "playlistend": limit,
+    }
+    items: list[dict] = []
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        res = ydl.extract_info(f"ytsearch{limit}:{q}", download=False) or {}
+        for entry in res.get("entries") or []:
+            if not entry:
+                continue
+            vid = entry.get("id")
+            dur = entry.get("duration") or 0
+            # Keep short vertical/reel-length clips (<= 95s or unknown)
+            if dur and dur > 95:
+                continue
+            url = entry.get("url") or (f"https://www.youtube.com/shorts/{vid}" if vid else "")
+            if url and not url.startswith("http"):
+                url = f"https://www.youtube.com/shorts/{url}"
+            if url:
+                items.append({
+                    "title": (entry.get("title") or "Trending Reel")[:80],
+                    "url": url,
+                    "uploader": (entry.get("uploader") or entry.get("channel") or "Creator")[:40],
+                })
+    return items
+
+
+async def search_reels_nologin(topic: str = "trending", limit: int = 8) -> list[dict]:
+    """Finds playable vertical short reels/shorts by topic — zero Instagram login required."""
+    return await asyncio.to_thread(_search_reels_sync, topic, limit)
