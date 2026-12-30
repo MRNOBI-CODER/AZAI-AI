@@ -12,7 +12,7 @@ def _bool(val: str, default: bool = False) -> bool:
 
 class Config:
     APP_NAME = "AZAI"
-    APP_VERSION = "4.0.0"
+    APP_VERSION = "5.5.0"
 
     # Community & Brand Links
     UPDATES_URL = os.getenv("UPDATES_URL", "https://t.me/EGOxNETWORKs").strip()
@@ -109,6 +109,9 @@ class Config:
         "ppt": 50,
         "pdf": 30,
         "tts": 15,
+        "edit": 100,
+        "chain": 50,
+        "reels": 10,
     }
 
     PLANS = {
