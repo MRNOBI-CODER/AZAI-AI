@@ -225,7 +225,7 @@ async def generate_reply(
             if image_bytes
             else list(
                 dict.fromkeys(
-                    ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", Config.GROQ_MODEL]
+                    [Config.GROQ_MODEL, "qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
                 )
             )
         )
@@ -402,6 +402,26 @@ async def detect_natural_intent(text: str) -> dict:
     ):
         return {"intent": "xray", "arg": url_match.group(1)}
 
+    # 3.5 Multi-Step Chained Agent (e.g. "search karke pdf aur voice bana de", "research karke ppt + audio")
+    if re.search(r"\b(aur|and|plus|\+|karke|krke|ke\s+baad|then|also|saath\s+me|sath\s+me)\b", tl):
+        steps: list[str] = []
+        if re.search(r"\b(search|research|news|latest|google|find|info)\b", tl):
+            steps.append("search")
+        if url_match and re.search(r"\b(xray|x-ray|audit|inspect|seo)\b", tl):
+            steps.append("xray")
+        if re.search(r"\b(pdf|notes\s+pdf)\b", tl):
+            steps.append("pdf")
+        if re.search(r"\b(ppt|pptx|presentation|slides)\b", tl):
+            steps.append("ppt")
+        if re.search(r"\b(website|landing\s+page|portfolio\s+site|web\s*app)\b", tl):
+            steps.append("site")
+        if re.search(r"\b(voice|audio|mp3|voiceover|bol\s+ke|tts)\b", tl):
+            steps.append("tts")
+        if re.search(r"\b(image|photo|poster|thumbnail|pic)\b", tl):
+            steps.append("img")
+        if len(steps) >= 2:
+            return {"intent": "chain", "arg": t, "steps": steps[:3]}
+
     # 4. Website / Landing Page / Web App Builder
     if re.search(
         r"\b(website\s+b[ae]?na\w*|site\s+b[ae]?na\w*|landing\s+page\s+b[ae]?na\w*|"
@@ -471,7 +491,23 @@ async def detect_natural_intent(text: str) -> dict:
     ):
         return {"intent": "remind", "arg": t}
 
-    # 10. Live Web Search
+    # 10. No-Login Reels / Shorts Discovery ("reels dikha", "anime reels chala", "bina login insta reels")
+    if re.search(
+        r"\b(reels?\s+(?:dikha\w*|chala\w*|bhej\w*|dekh\w*|play|watch|search|find|laa?o)|"
+        r"(?:insta|instagram)\s+reels?\s+(?:dikha\w*|dekh\w*|bina\s+login|watch|play)|"
+        r"(?:watch|play|show|find)\s+(?:me\s+)?(?:some\s+)?(?:insta(?:gram)?\s+)?reels?)\b",
+        tl,
+    ):
+        topic = re.sub(
+            r"\b(bina\s+login\s*(?:kiye)?|without\s+login|insta(?:gram)?|reels?|dikha\w*|chala\w*|bhej\w*|dekh\w*|watch|play|show|find|me|some|ke|ki|ka|yaar|bhai|azai)\b",
+            " ",
+            t,
+            flags=re.IGNORECASE,
+        )
+        topic = re.sub(r"\s+", " ", topic).strip(" ,.-:") or "trending"
+        return {"intent": "reels", "arg": topic}
+
+    # 11. Live Web Search
     if re.search(
         r"\b(search\s+web|google\s+kar\w*|web\s+search|latest\s+news|live\s+score|"
         r"aaj\s+ka\s+(?:rate|price|news|weather|mausam)|flight\s+book|flights?\s+from|"
@@ -482,3 +518,87 @@ async def detect_natural_intent(text: str) -> dict:
         return {"intent": "search", "arg": t}
 
     return {"intent": "chat", "arg": t}
+
+
+async def generate_reply_stream(
+    messages: list[dict],
+    is_owner: bool = False,
+    user_memory: Optional[list[str]] = None,
+    preferred_lang: str = "hinglish",
+    custom_instructions: str = "",
+):
+    """
+    Real-Time SSE Streaming Reply Generator (Groq ultra-fast ~0.4s first token).
+    Yields cumulative text chunks; falls back cleanly to generate_reply() on any error.
+    """
+    import json as _json
+
+    system_prompt = SYSTEM_PROMPT_OWNER if is_owner else SYSTEM_PROMPT_USER
+    if preferred_lang == "english":
+        system_prompt += "\n\nUser preferred default language: Crisp English (unless they switch to Hinglish)."
+    else:
+        system_prompt += "\n\nUser preferred default language: Natural Roman Hinglish (no Devanagari Hindi unless explicitly requested)."
+    if custom_instructions:
+        system_prompt += f"\n\nUser Custom Instructions (follow strictly unless unsafe):\n{custom_instructions[:1500]}"
+    if user_memory:
+        mem_block = "\n".join(f"- {m}" for m in user_memory[-15:])
+        system_prompt += f"\n\nRemembered facts about this user (use naturally when relevant):\n{mem_block}"
+
+    if Config.GROQ_API_KEY:
+        groq_models = list(
+            dict.fromkeys([Config.GROQ_MODEL, "qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"])
+        )
+        headers = {
+            "Authorization": f"Bearer {Config.GROQ_API_KEY}",
+            "Content-Type": "application/json",
+        }
+        chat_msgs = [{"role": "system", "content": system_prompt}] + list(messages)
+        client = _get_http()
+        for gqm in groq_models:
+            acc = ""
+            try:
+                payload = {
+                    "model": gqm,
+                    "messages": chat_msgs,
+                    "temperature": 0.7,
+                    "max_tokens": 2048,
+                    "stream": True,
+                }
+                async with client.stream(
+                    "POST",
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers=headers,
+                    json=payload,
+                    timeout=18.0,
+                ) as resp:
+                    if resp.status_code != 200:
+                        continue
+                    async for raw_line in resp.aiter_lines():
+                        if not raw_line or not raw_line.startswith("data:"):
+                            continue
+                        chunk_str = raw_line[5:].strip()
+                        if chunk_str == "[DONE]":
+                            break
+                        try:
+                            obj = _json.loads(chunk_str)
+                            delta = ((obj.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
+                            if delta:
+                                acc += delta
+                                yield acc
+                        except Exception:
+                            continue
+                if acc.strip() and not _is_canned_refusal(acc):
+                    return
+            except Exception as e:
+                logger.warning(f"Groq stream {gqm} failed: {_safe_err(e)}")
+                continue
+
+    # Fallback to full multi-provider router
+    full_text, _ = await generate_reply(
+        messages,
+        is_owner=is_owner,
+        user_memory=user_memory,
+        preferred_lang=preferred_lang,
+        custom_instructions=custom_instructions,
+    )
+    yield full_text
