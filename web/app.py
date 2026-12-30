@@ -1,9 +1,15 @@
+from urllib.parse import quote as _url_quote
+
+import httpx
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from config import Config
 from database import db
+from services.ai_router import generate_reply
+import base64 as _b64
+from services.tools import generate_image, get_reel_stream_info
 
 web_app = FastAPI(title=f"{Config.APP_NAME} Studio & Verification Server")
 
@@ -16,6 +22,15 @@ class VerifyPayload(BaseModel):
 class InstructionsPayload(BaseModel):
     uid: int
     instructions: str
+
+
+class ChatPayload(BaseModel):
+    uid: int
+    message: str
+
+
+class ReelPayload(BaseModel):
+    url: str
 
 
 @web_app.get("/")
@@ -133,6 +148,16 @@ async def azai_studio_page(uid: int = Query(default=0)):
   .panel {{ display: none; }}
   .panel.active {{ display: block; }}
   #toast {{ position: fixed; top: 14px; left: 50%; transform: translateX(-50%); background: #0f172a; color: #fff; padding: 8px 16px; border-radius: 99px; font-size: 12px; display: none; border: 1px solid var(--cyan); z-index: 120; }}
+  .chat-box {{ max-height: 52vh; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; padding-right: 4px; }}
+  .msg {{ padding: 10px 12px; border-radius: 13px; font-size: 13px; line-height: 1.45; white-space: pre-wrap; max-width: 88%; }}
+  .msg-user {{ align-self: flex-end; background: linear-gradient(135deg, #0284c7, #4f46e5); color: #fff; }}
+  .msg-ai {{ align-self: flex-start; background: rgba(15,23,42,0.95); border: 1px solid var(--border); color: var(--text); }}
+  .input-row {{ display: flex; gap: 8px; }}
+  input[type="text"], input[type="url"] {{
+    flex: 1; background: rgba(10,14,26,0.95); color: var(--text);
+    border: 1px solid var(--border); border-radius: 12px; padding: 11px 12px; font-size: 13px; outline: none;
+  }}
+  video.reel-video {{ width: 100%; max-height: 62vh; border-radius: 14px; background: #000; border: 1px solid var(--border); margin-top: 12px; }}
 </style>
 </head>
 <body>
@@ -174,11 +199,41 @@ async def azai_studio_page(uid: int = Query(default=0)):
       <div class="tool-card" onclick="copyCmd('/img cyberpunk wolf in rain')"><div class="tool-ico">🎨</div><div class="tool-title">HD FLUX Studio</div><div class="tool-cmd">/img &lt;prompt&gt;</div></div>
       <div class="tool-card" onclick="copyCmd('/ppt Cyber Security Basics')"><div class="tool-ico">📊</div><div class="tool-title">PowerPoint Deck</div><div class="tool-cmd">/ppt &lt;topic&gt;</div></div>
       <div class="tool-card" onclick="copyCmd('/pdf Python Cheat Sheet')"><div class="tool-ico">📄</div><div class="tool-title">PDF Notes Maker</div><div class="tool-cmd">/pdf &lt;topic&gt;</div></div>
+      <div class="tool-card" onclick="copyCmd('/edit MAPPA anime style')"><div class="tool-ico">✨</div><div class="tool-title">FLUX.2 Photo Edit</div><div class="tool-cmd">/edit &lt;prompt&gt;</div></div>
+      <div class="tool-card" onclick="copyCmd('/reels anime')"><div class="tool-ico">🎬</div><div class="tool-title">No-Login Reels</div><div class="tool-cmd">/reels &lt;topic&gt;</div></div>
     </div>
   </div>
 </div>
 
-<!-- TAB 2: MY HOSTED SITES + BUILT-IN PREVIEWER -->
+<!-- TAB 2: LIVE AI CHAT -->
+<div id="panel-chat" class="panel">
+  <div class="card">
+    <h3>💬 AZAI Live Chat</h3>
+    <div id="chatBox" class="chat-box">
+      <div class="msg msg-ai">Bol, kya scene hai? Seedha pooch — main yahin hoon.</div>
+    </div>
+    <div class="input-row">
+      <input id="chatInput" type="text" placeholder="Ask AZAI anything... (or /img neon sukuna)" onkeydown="if(event.key==='Enter')sendChat()" />
+      <button class="btn btn-primary" onclick="sendChat()">Send</button>
+    </div>
+  </div>
+</div>
+
+<!-- TAB 3: NO-LOGIN INSTAGRAM REELS PLAYER -->
+<div id="panel-reels" class="panel">
+  <div class="card">
+    <h3>🎬 No-Login Instagram Reel Player</h3>
+    <div class="site-sub" style="margin-bottom:10px;">Paste any public Instagram Reel link — watch or download with ZERO Instagram login.</div>
+    <div class="input-row">
+      <input id="reelUrlInput" type="url" placeholder="https://www.instagram.com/reel/..." />
+      <button class="btn btn-primary" onclick="loadReel()">Watch</button>
+    </div>
+    <div id="reelStatus" class="site-sub" style="margin-top:10px;"></div>
+    <div id="reelPlayerBox"></div>
+  </div>
+</div>
+
+<!-- TAB 4: MY HOSTED SITES + BUILT-IN PREVIEWER -->
 <div id="panel-sites" class="panel">
   <div class="card">
     <h3>🌐 My Live Hosted Sites</h3>
@@ -217,6 +272,8 @@ async def azai_studio_page(uid: int = Query(default=0)):
 
 <div class="tabs">
   <div class="tab active" onclick="switchTab('hud', this)">⚡ HUD</div>
+  <div class="tab" onclick="switchTab('chat', this)">💬 Chat</div>
+  <div class="tab" onclick="switchTab('reels', this)">🎬 Reels</div>
   <div class="tab" onclick="switchTab('sites', this)">🌐 Sites</div>
   <div class="tab" onclick="switchTab('brain', this)">🧠 Brain</div>
 </div>
@@ -325,6 +382,70 @@ async function delSite(slug) {{
   if (d.ok) {{ toast('Site deleted'); loadData(); }}
 }}
 
+async function sendChat() {{
+  const inp = document.getElementById('chatInput');
+  const box = document.getElementById('chatBox');
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = '';
+  const uDiv = document.createElement('div');
+  uDiv.className = 'msg msg-user';
+  uDiv.textContent = text;
+  box.appendChild(uDiv);
+  const aDiv = document.createElement('div');
+  aDiv.className = 'msg msg-ai';
+  aDiv.textContent = 'Thinking...';
+  box.appendChild(aDiv);
+  box.scrollTop = box.scrollHeight;
+  try {{
+    const res = await fetch('/api/studio/chat', {{
+      method: 'POST', headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ uid: UID, message: text }})
+    }});
+    const d = await res.json();
+    if (d.ok && d.image_b64) {{
+      aDiv.innerHTML = `<div style="margin-bottom:6px;">🎨 <b>FLUX HD Ready</b></div><img src="data:image/png;base64,${{d.image_b64}}" style="width:100%;border-radius:10px;border:1px solid var(--border);"/><div style="margin-top:6px;"><a class="btn btn-primary" href="data:image/png;base64,${{d.image_b64}}" download="azai_hd.png">⬇️ Download PNG</a></div>`;
+    }} else {{
+      aDiv.textContent = d.ok ? d.reply : (d.message || 'AI busy right now.');
+    }}
+  }} catch (e) {{
+    aDiv.textContent = 'Network error. Please retry.';
+  }}
+  box.scrollTop = box.scrollHeight;
+}}
+
+async function loadReel() {{
+  const url = document.getElementById('reelUrlInput').value.trim();
+  const st = document.getElementById('reelStatus');
+  const box = document.getElementById('reelPlayerBox');
+  if (!url) {{ toast('Paste a Reel URL first'); return; }}
+  st.textContent = 'Fetching Reel without login...';
+  box.innerHTML = '';
+  try {{
+    const res = await fetch('/api/studio/reel', {{
+      method: 'POST', headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ url }})
+    }});
+    const d = await res.json();
+    if (d.ok && d.proxy_url) {{
+      st.textContent = d.title || 'Reel Ready';
+      box.innerHTML = `
+        <video class="reel-video" controls autoplay playsinline src="${{d.proxy_url}}"></video>
+        <div style="margin-top:10px;display:flex;gap:8px;">
+          <a class="btn btn-primary" style="flex:1;padding:10px;" href="${{d.proxy_url}}" download="azai_reel.mp4">⬇️ Download MP4</a>
+          <a class="btn btn-ghost" href="${{d.embed_url}}" target="_blank">Embed ↗</a>
+        </div>`;
+    }} else if (d.embed_url) {{
+      st.textContent = 'Direct stream blocked — opening No-Login Embed fallback:';
+      box.innerHTML = `<iframe src="${{d.embed_url}}" style="width:100%;height:520px;border:1px solid var(--border);border-radius:14px;background:#000;margin-top:10px;" allowfullscreen></iframe>`;
+    }} else {{
+      st.textContent = d.message || 'Could not load this Reel (private or invalid link).';
+    }}
+  }} catch (e) {{
+    st.textContent = 'Network error while fetching Reel.';
+  }}
+}}
+
 loadData();
 </script>
 </body>
@@ -368,6 +489,82 @@ async def api_studio_instructions(payload: InstructionsPayload):
 async def api_studio_delete_site(slug: str, uid: int = Query(...)):
     ok = await db.delete_site(uid, slug)
     return JSONResponse({"ok": ok})
+
+
+@web_app.post("/api/studio/chat")
+async def api_studio_chat(payload: ChatPayload):
+    msg = (payload.message or "").strip()[:2000]
+    if not msg:
+        return JSONResponse({"ok": False, "message": "Empty message"}, status_code=400)
+    if msg.lower().startswith("/img "):
+        prompt = msg[5:].strip()
+        if prompt:
+            try:
+                img_bytes = await generate_image(prompt)
+                return JSONResponse({"ok": True, "image_b64": _b64.b64encode(img_bytes).decode("ascii")})
+            except Exception:
+                return JSONResponse({"ok": False, "message": "FLUX image engine is busy right now."}, status_code=503)
+    user = await db.get_user(payload.uid) if payload.uid else None
+    is_own = bool(payload.uid and payload.uid == Config.OWNER_ID)
+    try:
+        history = await db.get_history(payload.uid, limit=8) if user else []
+        history.append({"role": "user", "content": msg})
+        reply, _ = await generate_reply(
+            history,
+            is_owner=is_own,
+            user_memory=(user.get("facts") or []) if user else [],
+            preferred_lang=(user.get("preferred_lang") or "hinglish") if user else "hinglish",
+            custom_instructions=(user.get("custom_instructions") or "") if user else "",
+        )
+        if user:
+            await db.append_history(payload.uid, "user", msg)
+            await db.append_history(payload.uid, "assistant", reply)
+        return JSONResponse({"ok": True, "reply": reply})
+    except Exception:
+        return JSONResponse({"ok": False, "message": "AI servers are busy right now."}, status_code=503)
+
+
+@web_app.post("/api/studio/reel")
+async def api_studio_reel(payload: ReelPayload):
+    url = (payload.url or "").strip()
+    if not url.startswith("http"):
+        return JSONResponse({"ok": False, "message": "Please paste a valid Instagram Reel URL."}, status_code=400)
+    info = await get_reel_stream_info(url)
+    vurl = info.get("video_url") or ""
+    if vurl.startswith("http"):
+        proxy_url = f"/api/studio/reel-proxy?src={_url_quote(vurl, safe='')}"
+        return JSONResponse({
+            "ok": True,
+            "title": info.get("title") or "Instagram Reel",
+            "proxy_url": proxy_url,
+            "embed_url": info.get("embed_url") or url,
+        })
+    return JSONResponse({
+        "ok": False,
+        "embed_url": info.get("embed_url") or "",
+        "message": "Direct stream unavailable. Showing embed fallback.",
+    })
+
+
+@web_app.get("/api/studio/reel-proxy")
+async def api_studio_reel_proxy(src: str = Query(...)):
+    if not src.startswith("http"):
+        return JSONResponse({"ok": False}, status_code=400)
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://www.instagram.com/",
+    }
+
+    async def _stream():
+        async with httpx.AsyncClient(timeout=45, follow_redirects=True) as client:
+            async with client.stream("GET", src, headers=headers) as resp:
+                async for chunk in resp.aiter_bytes(65536):
+                    yield chunk
+
+    return StreamingResponse(_stream(), media_type="video/mp4")
 
 
 # ===========================================================================
